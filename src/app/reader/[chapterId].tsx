@@ -4,23 +4,32 @@ import { router, useLocalSearchParams } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { Image } from "expo-image";
 import { usePreventScreenCapture } from "expo-screen-capture";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AccessibilityInfo, Modal, PixelRatio, Platform, Pressable, ScrollView, StyleSheet, Text, View, type FlatList as RNFlatList } from "react-native";
-import { FlatList, GestureDetector, usePanGesture, usePinchGesture, useSimultaneousGestures, useTapGesture } from "react-native-gesture-handler";
-import Animated, { interpolate, scrollTo, useAnimatedReaction, useAnimatedRef, useAnimatedStyle, useDerivedValue, useScrollOffset, useSharedValue, withTiming, type AnimatedRef, type SharedValue } from "react-native-reanimated";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AccessibilityInfo, Alert, Modal, PixelRatio, Platform, Pressable, ScrollView, StyleSheet, Text, View, type FlatList as RNFlatList } from "react-native";
+import { FlatList, GestureDetector, useExclusiveGestures, usePanGesture, useLongPressGesture, usePinchGesture, useSimultaneousGestures, useTapGesture } from "react-native-gesture-handler";
+import Animated, { cubicBezier, interpolate, scrollTo, useAnimatedReaction, useAnimatedRef, useAnimatedStyle, useDerivedValue, useScrollOffset, useSharedValue, withTiming, type AnimatedRef, type SharedValue } from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
 import Svg, { Defs, Ellipse, G, RadialGradient, Stop, Text as SvgText } from "react-native-svg";
 import { scheduleOnRN } from "react-native-worklets";
-import { AudioPlayer, DownBtn, mmss } from "../../components/AudioPlayer";
+import { AudioPlayer, DownBtn, mmss, type AudioHandle } from "../../components/AudioPlayer";
 import { FeaturesMenu } from "../../components/FeaturesMenu";
+import { HighlightBar, type Card } from "../../components/HighlightBar";
+import { LENS_ZOOM, Lens, LiveMark, Marks, type Live } from "../../components/Highlights";
 import { LogoSpinner } from "../../components/Logo";
+import { ReadAlongBar } from "../../components/ReadAlongBar";
 import { ApiError, errorText } from "../../lib/api";
+import { UNIT, adjust, between, gripAt, gripsOf, isLong, limit, markAt, pack, pull, restyle, stroke, toPage, toScreen, upDown, type Frame, type Grip, type Mark, type Point } from "../../lib/highlightRules";
+import {
+  DEFAULT_TOOL, addMark, editMark, getHintSeen, getTool, inkOf, openMarks, redoMark, removeMark, saveTool, setHintSeen, undoMark, useCanRedo, useCanUndo, useMarks,
+  type MarkTool,
+} from "../../lib/highlights";
 import { getPageUrls, loadStudy, partLabel, type Study } from "../../lib/library";
 import { EXPIRED_MSG, isSaved, openSaved, readPage, updateSaved, type Manifest } from "../../lib/offline";
-import { getPage, getPageMode, getReadAlong, setLastChapter, setLastVariant, setPage, setPageMode, setReadAlong, type PageMode } from "../../lib/progress";
+import { DEFAULT_LOOK, getHoldHintSeen, getLook, getNight, getPage, getPageMode, getReadAlong, lastNight, rgba, saveLook, saveNight, setHoldHintSeen, setLastChapter, setLastVariant, setPage, setPageMode, setReadAlong, type ReadAlongLook, type PageMode } from "../../lib/progress";
 import type { Spot } from "../../lib/readAlong";
 import { ORIENTATIONS, useScreen } from "../../lib/screen";
 import { useSession } from "../../lib/session";
+import { toggleBookmark, toggleDone, useKept } from "../../lib/study";
 import { colors, fonts, houseEasing, radius, shadow } from "../../lib/theme";
 import { zoomAt } from "../../lib/zoom";
 
@@ -31,7 +40,11 @@ const SPACE = 16; // above and below a page while the player is open
 const TAP_ZOOM = 2; // double tap
 const FOLD_MS = 350; // player folding or opening
 const EDGE = 28; // floating buttons, from the screen's edges
+const HOLD_HINT_MS = 7000;
 const HIDE_MS = 5000; // untouched this long, the floating buttons hide
+const SIDEWAYS = 12; // a finger moving this far sideways starts a marker or underline
+const TURN = 60; // highlighting in Swipe: two fingers moving this far turn the page
+const NO_MARKS: Mark[] = [];
 const NEAR = 2; // downloaded pages unlocked on each side of the current one
 
 // /reader/{chapterId}?book={id}&variant={vid}: the reader's scope is one book,
@@ -43,7 +56,7 @@ export default function ReaderScreen() {
 }
 
 function Reader() {
-  const { chapterId, book: bookId, variant: variantId, full: startFull } = useLocalSearchParams<{ chapterId: string; book: string; variant?: string; full?: string }>();
+  const { chapterId, book: bookId, variant: variantId, full: startFull, page: startPage } = useLocalSearchParams<{ chapterId: string; book: string; variant?: string; full?: string; page?: string }>(); // page: a bookmark, from 0
   const { books } = useSession();
   const ownsBook = books.some((b) => b.id === bookId);
 
@@ -66,17 +79,78 @@ function Reader() {
   const owned = ownsBook && !!chapter && !chapter.locked;
 
   const [page, setPageState] = useState<number | null>(null);
-  const [night, setNight] = useState(false);
+  const [night, setNight] = useState(lastNight);
+  useEffect(() => {
+    getNight().then(setNight);
+  }, []);
   const [picker, setPicker] = useState(false);
+  const [tab, setTab] = useState<"chapters" | "bookmarks">("chapters"); // in the picker
+  const kept = useKept(); // finished ticks and bookmarks
 
   // Read along: light up the spoken word and turn pages with the audio.
   const [readAlong, setReadAlongState] = useState(false);
   const [canReadAlong, setCanReadAlong] = useState(false);
   const [spot, setSpot] = useState<Spot | null>(null);
   const [following, setFollowing] = useState(true); // false after a manual page turn
+  const [look, setLook] = useState(DEFAULT_LOOK);
+  const [lookBar, setLookBar] = useState(false); // the bar to change it, opened from Features
   useEffect(() => {
     getReadAlong().then(setReadAlongState);
+    getLook().then(setLook);
   }, []);
+  // Holding a word plays from it. Said once, the first time Read along is on.
+  const audio = useRef<AudioHandle>(null);
+  const canHold = readAlong && canReadAlong;
+  const [holdHint, setHoldHint] = useState(false);
+  useEffect(() => {
+    if (!canHold) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let live = true;
+    getHoldHintSeen().then((seenIt) => {
+      if (seenIt || !live) return;
+      setHoldHint(true);
+      setHoldHintSeen();
+      timer = setTimeout(() => setHoldHint(false), HOLD_HINT_MS);
+    });
+    return () => {
+      live = false;
+      clearTimeout(timer);
+      setHoldHint(false);
+    };
+  }, [canHold]);
+
+  // Highlights. While `marking`, one finger draws and two move the page.
+  const marks = useMarks(chapterId);
+  const [marking, setMarking] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [tool, setTool] = useState<MarkTool>(DEFAULT_TOOL);
+  const [hint, setHint] = useState(false);
+  const [lensPage, setLensPage] = useState<number | null>(null); // page in the zoom bubble
+  const [card, setCard] = useState<Card>(null); // the open card of the tools
+  const [lifted, setLifted] = useState(false); // the selected one is being dragged, so LiveMark draws it
+  const [draft, setDraft] = useState<Mark | null>(null); // the selected one while a slider moves
+  const canUndo = useCanUndo();
+  const canRedo = useCanRedo();
+  const chosen = (marking && marks?.find((m) => m.id === selectedId)) || null;
+  const selected = chosen && draft?.id === chosen.id ? draft : chosen;
+  const toolInk = inkOf(tool);
+  const freehand = tool.free && tool.style !== "box";
+  useEffect(() => {
+    getTool().then(setTool);
+    getHintSeen().then((yes) => setHint(!yes));
+  }, []);
+  // By page. Only the page with the selected one gets a new list while that one changes.
+  const marksByPage = useMemo(() => {
+    const by: Record<number, Mark[]> = {};
+    for (const m of marks ?? []) (by[m.page] ??= []).push(m);
+    return by;
+  }, [marks]);
+  const pageMarks = useMemo(() => {
+    const moving = lifted ? selectedId : draft?.id;
+    const on = marks?.find((m) => m.id === moving)?.page;
+    if (!moving || on === undefined) return marksByPage;
+    return { ...marksByPage, [on]: marksByPage[on].flatMap((m) => (m.id !== moving ? m : lifted || !draft ? [] : draft)) };
+  }, [marks, marksByPage, lifted, draft, selectedId]);
 
   // Pages are one list. Swipe: sideways, one page per screen. Scroll: downwards.
   // Pages are always laid out full size and only scaled down while the player is
@@ -108,6 +182,7 @@ function Reader() {
   // Full screen: no top bar, no status bar, player folded. The next chapter keeps it.
   const [full, setFull] = useState(startFull === "1");
   const wasOpen = useRef(true); // player, before full screen
+  const reopen = useRef(false); // player was open when highlighting started
 
   // The page count (and in full screen the exit button and round icon) hide when the
   // student hasn't touched the page for a while. Pages moved by the audio don't count.
@@ -263,6 +338,18 @@ function Reader() {
     ty.set(withTiming(0));
   };
 
+  const mark = (p: number) => {
+    if (p === page) return;
+    if (swipe) setSelectedId(null); // its page is gone, so its handles must go too
+    setPageState(p);
+    setPage(chapterId, p);
+  };
+  const show = (p: number) => {
+    resetZoom();
+    mark(p);
+    scrollList(p * step);
+  };
+
   // The pinch may have dragged a page halfway: put it back in place.
   const startZoom = () => {
     setZoomed(true);
@@ -301,16 +388,20 @@ function Reader() {
       if (scale.value <= 1.02) scheduleOnRN(resetZoom);
     },
   });
+  const turn = (by: number) => {
+    const p = (page ?? 0) + by;
+    if (p >= 0 && p < (chapter?.pages ?? 0)) show(p);
+  };
   const pan = usePanGesture({
-    minPointers: 1,
-    enabled: zoomed,
+    minPointers: marking ? 2 : 1,
+    enabled: zoomed || marking,
     onActivate: () => {
       "worklet";
       scheduleOnRN(tookOver);
     },
     onUpdate: (e) => {
       "worklet";
-      if (scale.value <= 1 || hold.value) return;
+      if ((scale.value <= 1 && !marking) || hold.value) return;
       const maxX = ((scale.value - 1) * width) / 2;
       const maxY = ((scale.value - 1) * view.value) / 2;
       tx.set(Math.min(maxX, Math.max(-maxX, tx.value + e.changeX)));
@@ -323,9 +414,14 @@ function Reader() {
       offset.set(Math.min(Math.max(0, contentH.value - view.value / fit.value), Math.max(0, offset.value - rest / (scale.value * fit.value))));
       scrollTo(list, 0, offset.value, false);
     },
+    onDeactivate: (e) => {
+      "worklet";
+      if (marking && swipe && scale.value < 1.05 && Math.abs(e.translationX) > TURN) scheduleOnRN(turn, e.translationX < 0 ? 1 : -1);
+    },
   });
   const doubleTap = useTapGesture({
     numberOfTaps: 2,
+    enabled: !marking,
     onActivate: (e) => {
       "worklet";
       if (scale.value > 1.02) {
@@ -345,7 +441,249 @@ function Reader() {
       ty.set(withTiming(at.ty));
     },
   });
-  const gestures = useSimultaneousGestures(pinch, pan, doubleTap);
+
+  // ---- Highlighting ----
+
+  // Where a page's picture is on the screen now, and which page is under a point.
+  const frameOf = (p: number): Frame => {
+    "worklet";
+    const ratio = ratios[p] ?? PAGE_RATIO;
+    const w = Math.min(pageW, pageH / ratio) * scale.value * fit.value * shrink.value;
+    return { cx: width / 2 + tx.value, cy: view.value / 2 + ty.value + scale.value * (pageCentreY(p) - view.value / 2), w, h: w * ratio };
+  };
+  const pageAt = (y: number) => {
+    "worklet";
+    if (swipe) return page ?? 0;
+    const top = Math.min(offset.value, Math.max(0, contentH.value - view.value / fit.value));
+    return Math.floor((top + (view.value / 2 + (y - view.value / 2 - ty.value) / scale.value) / fit.value) / step);
+  };
+
+  const shape = useSharedValue<Live | null>(null); // the highlight under the finger; the pages draw all others
+  const aim = useSharedValue<Point | null>(null); // the pointer; null = no finger down
+  const aimPage = useSharedValue(0);
+  // What the finger is doing. from: its first touch; at: the same spot on the page; held: the
+  // selected highlight as it was; y: the level once locked.
+  const act = useSharedValue<{ page: number; grip: Grip | null; from: Point; at: Point; held: Mark | null; y: number | null; moved: boolean } | null>(null);
+  const shapeFrame = useDerivedValue(() => {
+    const on = shape.value?.page ?? selected?.page;
+    return on === undefined ? null : frameOf(on);
+  });
+  const aimFrame = useDerivedValue(() => (aim.value ? frameOf(aimPage.value) : null));
+
+  // The page now draws the finished stroke, so the moving copy can go.
+  useEffect(() => {
+    if (!act.get()) shape.set(null);
+  }, [marks, act, shape]);
+
+  const pickTool = (patch: Partial<MarkTool>, keep = true) => {
+    const next = { ...tool, ...patch };
+    setTool(next);
+    if (keep) saveTool(next);
+  };
+  // The selected highlight, and the tool too, so the next one looks the same. done: false while the slider moves.
+  const changeInk = (patch: { color?: string; size?: number }, done: boolean) => {
+    const of = chosen?.style ?? tool.style;
+    pickTool({ color: patch.color ?? tool.color, sizes: { ...tool.sizes, [of]: patch.size ?? tool.sizes[of] } }, done);
+    if (!chosen) return;
+    const next = restyle(chosen, patch, ratios[chosen.page] ?? PAGE_RATIO);
+    setDraft(done ? null : next);
+    const same = (Object.keys(patch) as (keyof typeof patch)[]).every((k) => patch[k] === chosen[k]);
+    if (done && !same) editMark(chapterId, next.id, next);
+  };
+  const stepBack = (on: number | null) => {
+    if (on !== null && on !== page) show(on); // so the change is seen
+  };
+  const startMarking = (id: string | null) => {
+    setSelectedId(id);
+    setDraft(null);
+    setCard(null);
+    if (marking) return;
+    setLookBar(false);
+    if (spot) setFollowing(false);
+    reopen.current = !mini;
+    if (!mini) setFolded(true);
+    setMarking(true);
+  };
+  const stopMarking = () => {
+    if (!marking) return;
+    setMarking(false);
+    setSelectedId(null);
+    setDraft(null);
+    if (reopen.current && mini) setFolded(false);
+  };
+  // A new stroke has begun: give it room.
+  const startStroke = () => {
+    setSelectedId(null);
+    setCard(null);
+  };
+  const finishStroke = (done: Live | null, frameW: number) => {
+    setLifted(false);
+    if (!done) return shape.set(null);
+    const { held, ...made } = done;
+    if (held) {
+      if (chosen) editMark(chapterId, chosen.id, { x: made.x, y: made.y, w: made.w, h: made.h });
+      else shape.set(null);
+      return;
+    }
+    const line = made.path && pack(made.path, 3.5 / frameW, ratios[made.page] ?? PAGE_RATIO);
+    if (made.path && !line) return shape.set(null); // an accidental touch
+    const added = addMark(chapterId, { ...made, ...line });
+    if (!added) {
+      shape.set(null);
+      Alert.alert("Too many highlights", "This chapter is full. Delete some highlights to add new ones.");
+      return;
+    }
+    setSelectedId(added.id);
+    if (hint) {
+      setHint(false);
+      setHintSeen();
+    }
+  };
+
+  const draw = usePanGesture({
+    maxPointers: 1,
+    minDistance: 4,
+    enabled: marking,
+    onBegin: (e) => {
+      "worklet";
+      const finger = { x: e.x, y: e.y };
+      shape.set(null);
+      const grip = selected && gripAt(finger, selected, frameOf(selected.page), width);
+      if (grip) {
+        act.set({ page: selected.page, grip, from: finger, at: finger, held: selected, y: null, moved: false });
+        return;
+      }
+      const on = pageAt(finger.y);
+      if (on < 0 || on >= (chapter?.pages ?? 0)) return;
+      act.set({ page: on, grip: null, from: finger, at: toPage(finger, frameOf(on)), held: null, y: null, moved: false });
+      aimPage.set(on);
+      aim.set(finger);
+      scheduleOnRN(setLensPage, on);
+    },
+    onUpdate: (e) => {
+      "worklet";
+      const a = act.value;
+      if (!a) return;
+      if (e.numberOfPointers > 1) {
+        // A second finger: they want to move the page.
+        act.set(null);
+        aim.set(null);
+        scheduleOnRN(finishStroke, null, 1);
+        return;
+      }
+      const f = frameOf(a.page);
+      if (a.grip && a.held) {
+        const now = { ...a.held, ...adjust(a.held, a.grip, (e.x - a.from.x) / f.w, upDown(a.held, a.grip, e.y - a.from.y) / f.h), held: true };
+        shape.set(now);
+        if (!a.moved) {
+          act.set({ ...a, moved: true });
+          scheduleOnRN(setLifted, true);
+          scheduleOnRN(setLensPage, a.page);
+        }
+        if (a.grip !== "move") {
+          aimPage.set(a.page);
+          const box = toScreen(now, f);
+          const first = a.grip === "start";
+          aim.set({ x: first ? box.x : box.x + box.w, y: isLong(now) ? gripsOf(now, f, width)[a.grip].y : first ? box.y : box.y + box.h });
+        }
+        return;
+      }
+      const finger = { x: e.x, y: e.y };
+      const p = toPage(finger, f);
+      const base = { page: a.page, path: null, ...toolInk };
+      if (tool.style === "box") {
+        aim.set(finger);
+        const rect = between(a.at, p);
+        if (rect) {
+          shape.set({ ...base, ...rect });
+          if (!a.moved) {
+            act.set({ ...a, moved: true });
+            scheduleOnRN(startStroke);
+          }
+        } else if (a.moved) shape.set(null);
+        return;
+      }
+      if (freehand) {
+        aim.set(finger);
+        // The last point is always the finger, so nothing lags. The line before it settles calmly.
+        let path = shape.value?.path?.slice(0, -2) ?? [limit(a.at.x, 0, 1) * UNIT, limit(a.at.y, 0, 1) * UNIT];
+        const n = path.length;
+        const pen = toScreen({ x: path[n - 2] / UNIT, y: path[n - 1] / UNIT, w: 0, h: 0 }, f);
+        const next = pull(pen, finger);
+        // Very long: every second point is enough.
+        if (n > 1600) path = path.filter((_, i) => i % 4 < 2);
+        if (next) {
+          const to = toPage(next, f);
+          path = [...path, limit(to.x, 0, 1) * UNIT, limit(to.y, 0, 1) * UNIT];
+        }
+        shape.set({ ...base, x: 0, y: 0, w: 1, h: 1, path: [...path, limit(p.x, 0, 1) * UNIT, limit(p.y, 0, 1) * UNIT] });
+        if (!a.moved) {
+          act.set({ ...a, moved: true });
+          scheduleOnRN(startStroke);
+        }
+        return;
+      }
+      // Up and down only aims, until the finger goes sideways: then the line stays level.
+      if (a.y === null) {
+        aim.set(finger);
+        if (Math.abs(e.x - a.from.x) < SIDEWAYS) return;
+        act.set({ ...a, y: p.y, moved: true });
+        scheduleOnRN(startStroke);
+      }
+      const y = a.y ?? p.y;
+      aim.set({ x: finger.x, y: f.cy + (y - 0.5) * f.h });
+      const rect = stroke(a.at.x, p.x, y, toolInk, ratios[a.page] ?? PAGE_RATIO);
+      shape.set(rect && { ...base, ...rect });
+    },
+    onFinalize: (e) => {
+      "worklet";
+      const a = act.value;
+      aim.set(null);
+      act.set(null);
+      if (!a) return;
+      const done = !e.canceled && a.moved ? shape.value : null;
+      const tremble = !a.held && done?.path?.length === 4; // a free line that never settled
+      scheduleOnRN(finishStroke, tremble ? null : done, frameOf(a.page).w);
+    },
+  });
+
+  // A tap on a highlight selects it, also while just reading. Any other tap unselects.
+  const onTap = (x: number, y: number) => {
+    setCard(null);
+    const p = pageAt(y);
+    const f = frameOf(p);
+    const hit = markAt(marks ?? NO_MARKS, p, { x, y }, f);
+    if (hit) startMarking(hit.id);
+    else if (!selected || !gripAt({ x, y }, selected, frameOf(selected.page), width)) setSelectedId(null);
+  };
+  const tap = useTapGesture({
+    maxDistance: 8, // without it a quick drag counts as a tap
+    onActivate: (e) => {
+      "worklet";
+      scheduleOnRN(onTap, e.x, e.y);
+    },
+  });
+  const taps = useExclusiveGestures(doubleTap, tap);
+  const onHold = (x: number, y: number) => {
+    const p = pageAt(y);
+    audio.current
+      ?.playAt(p, toPage({ x, y }, frameOf(p)))
+      .then((yes) => {
+        if (!yes) return;
+        setFollowing(true);
+        setHoldHint(false);
+      })
+      .catch(() => {});
+  };
+  const holdWord = useLongPressGesture({
+    minDuration: 500, // a tap gives up after the same time, so one touch is never both
+    enabled: canHold && !marking,
+    onActivate: (e) => {
+      "worklet";
+      scheduleOnRN(onHold, e.x, e.y);
+    },
+  });
+  const gestures = useSimultaneousGestures(pinch, pan, draw, holdWord, taps);
   const zoomStyle = useAnimatedStyle(() => ({
     transform: [{ translateX: tx.value }, { translateY: ty.value }, { scale: scale.value }],
   }));
@@ -358,7 +696,8 @@ function Reader() {
       setLastChapter(`${bookId}:${variantId}`, chapterId);
       setLastVariant(bookId, variantId);
     }
-    getPage(chapterId).then((p) => setPageState(Math.max(0, Math.min(p, chapter.pages - 1))));
+    const first = startPage && /^\d+$/.test(startPage) ? Promise.resolve(Number(startPage)) : getPage(chapterId);
+    first.then((p) => setPageState(Math.max(0, Math.min(p, chapter.pages - 1))));
   }, [chapterId, owned]); // eslint-disable-line react-hooks/exhaustive-deps -- chapter is derived from chapterId
 
   useEffect(() => {
@@ -370,6 +709,10 @@ function Reader() {
     return () => {
       live = false;
     };
+  }, [chapterId, owned]);
+
+  useEffect(() => {
+    if (owned) openMarks(chapterId).catch(() => {}); // no internet: the phone's copy is already showing
   }, [chapterId, owned]);
 
   // On leaving, so the pages never change under the student.
@@ -424,17 +767,6 @@ function Reader() {
     setUrlsKey(urlsKey + 1);
   }, [urlsKey]);
 
-  const mark = (p: number) => {
-    if (p === page) return;
-    setPageState(p);
-    setPage(chapterId, p);
-  };
-  const show = (p: number) => {
-    resetZoom();
-    mark(p);
-    scrollList(p * step);
-  };
-
   // A fresh list (first open, mode flip, rotation) starts at the current page
   // without always reporting it.
   const listReady = page !== null && !!mode;
@@ -460,7 +792,7 @@ function Reader() {
   const spotPage = spot?.page;
   const spotY = spot?.line[1];
   useEffect(() => {
-    if (!following || !spot || page === null || !mode) return;
+    if (!following || marking || !spot || page === null || !mode) return;
     if (swipe) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- the audio (outside React) turns the page
       if (spot.page !== page) show(spot.page);
@@ -497,6 +829,19 @@ function Reader() {
   const nextChapter = chapters.slice(idx + 1).find((c) => !c.locked);
   const prevChapter = chapters.slice(0, idx).reverse().find((c) => !c.locked);
 
+  const isDone = !!kept[chapter.id]?.done;
+  const bookmarks = chapters.filter((c) => !c.locked).flatMap((c) =>
+    (kept[c.id]?.bookmarks ?? []).filter((p) => p < c.pages).map((p) => ({ chapter: c, page: p })) // a corrected chapter can be shorter
+  );
+  const flipBookmark = (id: string, p: number) => {
+    if (!toggleBookmark(id, p)) Alert.alert("Too many bookmarks", "Remove some bookmarks in this chapter to add new ones.");
+  };
+
+  const flipNight = () => {
+    setNight(!night);
+    saveNight(!night);
+  };
+
   const go = (p: number) => {
     if (p >= pageCount) return nextChapter && router.replace(`/reader/${nextChapter.id}${query}`);
     if (p < 0) return prevChapter && router.replace(`/reader/${prevChapter.id}${query}`);
@@ -508,6 +853,8 @@ function Reader() {
   const bg = full ? (night ? BACK_NIGHT : BACK_DAY) : night ? "#101024" : colors.white;
   const ink = night ? colors.nightInk : colors.ink;
   const cur = page ?? 0;
+  const lens = lensPage ?? cur;
+  const lookOpen = lookBar && readAlong && canReadAlong;
   const fabOn = mini && (!full || awake);
 
   // Pages at rest size, whole screen pixels. Android doesn't blur a scaled page, and
@@ -518,6 +865,10 @@ function Reader() {
   const sharpPages = sharpOn ? [cur - 1, cur, cur + 1].filter((i) => urls?.[i] && ratios[i]) : [];
   const isSharp = (i: number) => sharpPages.includes(i) && ready[i] === smallSize;
 
+  const openLook = () => {
+    stopMarking();
+    setLookBar(true);
+  };
   const onScroll = (pos: number) => {
     at.current = pos;
     if (target.current !== null) {
@@ -551,7 +902,10 @@ function Reader() {
           </Pressable>
           <View style={s.titleWrap}>
             <Pressable
-              onPress={() => setPicker(true)}
+              onPress={() => {
+                setTab("chapters");
+                setPicker(true);
+              }}
               accessibilityLabel="Pick a chapter"
               style={({ pressed }) => [s.chip, s.titleBtn, night && s.chipNight, (pressed || picker) && s.chipPressed]}
             >
@@ -577,13 +931,30 @@ function Reader() {
             night={night}
             features={[
               {
+                icon: "pencil",
+                label: "Highlight",
+                on: marking,
+                disabled: !marks || chapter.pages === 0,
+                closes: true,
+                onPress: () => (marking ? stopMarking() : startMarking(null)),
+              },
+              {
+                icon: kept[chapter.id]?.bookmarks.includes(cur) ? "bookmark" : "bookmark-outline",
+                label: "Bookmark",
+                on: !!kept[chapter.id]?.bookmarks.includes(cur),
+                disabled: chapter.pages === 0,
+                onPress: () => flipBookmark(chapter.id, cur),
+              },
+              {
                 icon: "ear-outline",
                 label: "Read along",
                 on: readAlong && canReadAlong,
                 disabled: !canReadAlong,
+                sub: readAlong && canReadAlong ? { icon: "color-palette-outline", label: "Read along colours", onPress: () => openLook() } : undefined,
                 onPress: () => {
                   setReadAlongState(!readAlong);
                   setReadAlong(!readAlong);
+                  setLookBar(false);
                   setFollowing(true);
                 },
               },
@@ -600,7 +971,7 @@ function Reader() {
                       },
                     } as const,
                   ]),
-              { icon: night ? "sunny" : "moon", label: "Night", on: night, onPress: () => setNight(!night) },
+              { icon: night ? "sunny" : "moon", label: "Night", on: night, onPress: flipNight },
             ]}
           />
         </View>
@@ -623,12 +994,12 @@ function Reader() {
                   <FlatList
                     key={`${swipe}:${width}`}
                     ref={list}
-                    simultaneousWith={[pinch, doubleTap]}
+                    simultaneousWith={[pinch, doubleTap, tap, holdWord]}
                     data={Array.from({ length: pageCount }, (_, i) => i)}
                     keyExtractor={String}
                     horizontal={swipe}
                     pagingEnabled={swipe}
-                    scrollEnabled={!zoomed}
+                    scrollEnabled={!zoomed && !marking}
                     showsHorizontalScrollIndicator={false}
                     initialScrollIndex={page}
                     getItemLayout={(_, index) => ({ length: step, offset: step * index, index })}
@@ -658,6 +1029,8 @@ function Reader() {
                         hidden={isSharp(item)}
                         night={night}
                         spot={spot?.page === item ? spot : null}
+                        look={look}
+                        marks={pageMarks[item] ?? NO_MARKS}
                         mark={study.watermark}
                         ratio={ratios[item]}
                         onError={refreshUrls}
@@ -665,24 +1038,37 @@ function Reader() {
                       />
                     )}
                     ListFooterComponent={
-                      nextChapter ? (
-                        <Animated.View style={[s.nextWrap, { width }, swipe && nextStyle]}>
-                          <View style={[s.nextCard, night && s.nextCardNight]}>
-                            <Text style={[s.nextEyebrow, night && { color: "#a5a5ff" }]}>Next chapter</Text>
-                            <Text style={[s.nextTitle, { color: ink }]}>
-                              Ch {nextChapter.number} · {nextChapter.title}
-                            </Text>
-                            <Pressable
-                              onPress={() => go(pageCount)}
-                              accessibilityRole="button"
-                              style={({ pressed }) => [s.chip, s.nextBtn, pressed && s.chipPressed]}
-                            >
-                              <Text style={s.nextBtnText}>Open chapter</Text>
-                              <Ionicons name="chevron-forward" size={17} color={colors.white} />
-                            </Pressable>
-                          </View>
-                        </Animated.View>
-                      ) : undefined
+                      <Animated.View style={[s.nextWrap, { width }, swipe && nextStyle]}>
+                        <View style={[s.nextCard, night && s.nextCardNight]}>
+                          <Pressable
+                            onPress={() => toggleDone(chapter.id)}
+                            accessibilityRole="checkbox"
+                            accessibilityLabel="Mark this chapter as done"
+                            accessibilityState={{ checked: isDone }}
+                            style={({ pressed }) => [s.chip, s.nextBtn, s.doneBtn, night && s.chipNight, isDone && s.doneBtnOn, pressed && s.chipPressed]}
+                          >
+                            <Ionicons name={isDone ? "checkmark-circle" : "checkmark-circle-outline"} size={20} color={isDone ? colors.white : night ? colors.nightInk : colors.done} />
+                            <Text style={[s.nextBtnText, !isDone && { color: ink }]}>{isDone ? "Done" : "Mark as done"}</Text>
+                          </Pressable>
+                          {nextChapter && (
+                            <>
+                              <View style={[s.nextLine, night && { backgroundColor: "#2c2c55" }]} />
+                              <Text style={[s.nextEyebrow, night && { color: "#a5a5ff" }]}>Next chapter</Text>
+                              <Text style={[s.nextTitle, { color: ink }]}>
+                                Ch {nextChapter.number} · {nextChapter.title}
+                              </Text>
+                              <Pressable
+                                onPress={() => go(pageCount)}
+                                accessibilityRole="button"
+                                style={({ pressed }) => [s.chip, s.nextBtn, pressed && s.chipPressed]}
+                              >
+                                <Text style={s.nextBtnText}>Open chapter</Text>
+                                <Ionicons name="chevron-forward" size={17} color={colors.white} />
+                              </Pressable>
+                            </>
+                          )}
+                        </View>
+                      </Animated.View>
                     }
                   />
                 )}
@@ -706,12 +1092,42 @@ function Reader() {
                       onReady={onReady}
                       night={night}
                       spot={spot?.page === i ? spot : null}
+                      look={look}
+                      marks={pageMarks[i] ?? NO_MARKS}
                       mark={study.watermark}
                     />
                   ))}
                 </SharpPages>
               )}
             </Animated.View>
+            <LiveMark shape={shape} frame={shapeFrame} selected={selected} free={marking && (freehand || !!selected?.path)} color={selected?.color ?? tool.color} width={width} />
+            {marking && (
+              <Lens
+                aim={aim}
+                frame={aimFrame}
+                shape={shape}
+                zoom={scale}
+                free={freehand || !!selected?.path}
+                color={selected?.color ?? tool.color}
+                width={width}
+                page={{ width: pageW, height: pageH }}
+                ratio={ratios[lens] ?? PAGE_RATIO}
+                night={night}
+              >
+                <Sheet
+                  size={{ width: pageW * LENS_ZOOM, height: pageH * LENS_ZOOM }}
+                  scale={LENS_ZOOM}
+                  night={night}
+                  spot={null}
+                  look={look}
+                  marks={pageMarks[lens] ?? NO_MARKS}
+                  mark={study.watermark}
+                  ratio={ratios[lens]}
+                >
+                  <Image source={urls?.[lens]} style={StyleSheet.absoluteFill} contentFit="contain" cachePolicy="memory" />
+                </Sheet>
+              </Lens>
+            )}
           </View>
         </GestureDetector>
 
@@ -731,8 +1147,8 @@ function Reader() {
           </View>
         )}
 
-        {spot && !following && (
-          <Animated.View style={[s.backWrap, backStyle]}>
+        <Animated.View pointerEvents="box-none" style={[s.backWrap, { left: 16 + insets.left, right: 16 + insets.right }, backStyle]}>
+          {spot && !following && !marking && (
             <Pressable
               onPress={() => setFollowing(true)}
               accessibilityRole="button"
@@ -741,7 +1157,61 @@ function Reader() {
               <Ionicons name="ear-outline" size={17} color={colors.white} />
               <Text style={s.backToAudioText}>Back to audio</Text>
             </Pressable>
-          </Animated.View>
+          )}
+          {holdHint && !marking && !lookOpen && (
+            <View pointerEvents="none" style={[s.chip, s.backToAudio, night && s.chipNight, s.holdHint]}>
+              <Text style={[s.backToAudioText, { color: ink }]}>Hold a word to play from there</Text>
+            </View>
+          )}
+          {lookOpen && (
+            <ReadAlongBar
+              look={look}
+              night={night}
+              onChange={(next) => {
+                setLook(next);
+                saveLook(next);
+              }}
+              onClose={() => setLookBar(false)}
+            />
+          )}
+        </Animated.View>
+
+        {marking && (
+          <View pointerEvents="box-none" style={[s.tools, { left: insets.left, width }]}>
+            <HighlightBar
+              card={card}
+              onCard={setCard}
+              tool={tool}
+              selected={selected}
+              anchor={chosen}
+              frame={shapeFrame}
+              shape={shape}
+              aim={aim}
+              pageWidth={pageW}
+              width={width}
+              height={mini ? area : area - bottom}
+              foot={mini ? insets.bottom + EDGE + 62 : 6}
+              short={landscape}
+              hint={hint}
+              night={night}
+              canUndo={canUndo}
+              canRedo={canRedo}
+              onUndo={() => stepBack(undoMark(chapterId))}
+              onRedo={() => stepBack(redoMark(chapterId))}
+              onInk={changeInk}
+              onTool={pickTool}
+              onNote={(note) => selected && editMark(chapterId, selected.id, { note })}
+              onDelete={() => {
+                if (selected) removeMark(chapterId, selected.id);
+                setSelectedId(null);
+              }}
+              onUnselect={() => {
+                setSelectedId(null);
+                setDraft(null);
+              }}
+              onClose={stopMarking}
+            />
+          </View>
         )}
 
         {/* Folded, this only shrinks out of sight: unmounting it would stop the audio. */}
@@ -763,6 +1233,7 @@ function Reader() {
             {chapter.hasAudio && (
               <AudioPlayer
                 key={chapter.id}
+                ref={audio}
                 compact={landscape}
                 chapterId={chapter.id}
                 title={`Ch ${chapter.number} · ${chapter.title}`}
@@ -837,50 +1308,106 @@ function Reader() {
         {/* Android draws this under the status bar. */}
         <View style={[s.sheet, { paddingLeft: 20 + insets.left, paddingRight: 20 + insets.right }, Platform.OS === "android" && { paddingTop: insets.top + 20 }]}>
           <View style={s.sheetHead}>
-            <Text style={s.sheetTitle}>Chapters</Text>
+            <View style={s.tabs} accessibilityRole="tablist">
+              {/* The purple pill slides under the open tab. */}
+              <View pointerEvents="none" style={s.tabTrack}>
+                <Animated.View style={[s.tabPill, TAB_SLIDE, { left: tab === "chapters" ? "0%" : "50%" }]} />
+              </View>
+              {(["chapters", "bookmarks"] as const).map((t) => (
+                <Pressable
+                  key={t}
+                  onPress={() => setTab(t)}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: tab === t }}
+                  style={s.tab}
+                >
+                  {/* No room for icons on the smallest phones. */}
+                  {win.width >= 350 && <Ionicons name={t === "chapters" ? "list" : tab === t ? "bookmark" : "bookmark-outline"} size={16} color={tab === t ? colors.white : colors.primaryDeep} />}
+                  <Text numberOfLines={1} maxFontSizeMultiplier={1.2} style={[s.tabText, tab === t && { color: colors.white }]}>{t === "chapters" ? "Chapters" : "Bookmarks"}</Text>
+                </Pressable>
+              ))}
+            </View>
             <DownBtn label="Close chapters" onPress={() => setPicker(false)} />
           </View>
-          <ScrollView>
-            {/* One outlined box per part: part name on top, its chapters as
-                plain rows split by thin lines. */}
-            {parts.map((part, pi) => (
-              <View key={part.id} style={s.sheetGroup}>
-                <Text style={s.sheetPart}>{partLabel(part, pi, !!variant)}</Text>
-                {part.chapters.map((c) => {
-                  const on = c.id === chapter.id;
-                  return (
-                    <Pressable
-                      key={c.id}
-                      disabled={c.locked}
-                      onPress={() => {
-                        setPicker(false);
-                        if (!on) router.replace(`/reader/${c.id}${query}`);
-                      }}
-                      style={({ pressed }) => [s.sheetRow, on ? s.sheetRowOn : pressed && s.sheetRowPressed]}
-                    >
-                      <View style={[s.sheetNum, on && s.sheetNumOn]}>
-                        <Text style={s.sheetNumText}>Ch {c.number}</Text>
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <Text style={[s.sheetCh, on && { color: colors.primaryDeep }, c.locked && { color: colors.inkSoft }]} numberOfLines={2}>
-                          {c.title}
-                        </Text>
-                        {c.locked && <Text style={s.sheetLocked}>Not included in your plan</Text>}
-                      </View>
-                      {on && <Ionicons name="checkmark-circle" size={20} color={colors.primary} />}
-                      {c.locked && <Ionicons name="lock-closed" size={16} color={colors.inkSoft} />}
-                      {c.hasAudio && !!c.seconds && (
-                        <View style={s.sheetAudio} accessible accessibilityLabel={`Audio length ${mmss(c.seconds)}`}>
-                          <Feather name="headphones" size={13} color={colors.primary} />
-                          <Text style={s.sheetTime}>{mmss(c.seconds)}</Text>
+          {tab === "bookmarks" ? (
+            <ScrollView>
+              {bookmarks.length === 0 ? (
+                <Text style={s.noMarks}>No bookmarks yet. Open a page, tap Features, then Bookmark.</Text>
+              ) : (
+                <View style={s.sheetGroup}>
+                  {bookmarks.map(({ chapter: c, page: p }) => (
+                    <View key={`${c.id}:${p}`} style={s.markRow}>
+                      <Pressable
+                        onPress={() => {
+                          setPicker(false);
+                          if (c.id === chapter.id) go(p);
+                          else router.replace(`/reader/${c.id}${query}&page=${p}`);
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Chapter ${c.number}, ${c.title}, page ${p + 1}`}
+                        style={({ pressed }) => [s.sheetRow, { flex: 1, borderTopWidth: 0 }, pressed && s.sheetRowPressed]}
+                      >
+                        <View style={s.sheetNum}>
+                          <Text style={s.sheetNumText}>Ch {c.number}</Text>
                         </View>
-                      )}
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ))}
-          </ScrollView>
+                        <View style={{ flex: 1 }}>
+                          <Text style={s.sheetCh} numberOfLines={2}>
+                            {c.title}
+                          </Text>
+                          <Text style={s.markPage}>Page {p + 1}</Text>
+                        </View>
+                      </Pressable>
+                      <Pressable onPress={() => flipBookmark(c.id, p)} hitSlop={6} accessibilityRole="button" accessibilityLabel={`Remove bookmark, page ${p + 1}`} style={s.markBin}>
+                        <Ionicons name="trash-outline" size={19} color={colors.inkSoft} />
+                      </Pressable>
+                    </View>
+                  ))}
+                </View>
+              )}
+            </ScrollView>
+          ) : (
+            <ScrollView>
+              {/* One outlined box per part: part name on top, its chapters as
+                  plain rows split by thin lines. */}
+              {parts.map((part, pi) => (
+                <View key={part.id} style={s.sheetGroup}>
+                  <Text style={s.sheetPart}>{partLabel(part, pi, !!variant)}</Text>
+                  {part.chapters.map((c) => {
+                    const on = c.id === chapter.id;
+                    return (
+                      <Pressable
+                        key={c.id}
+                        disabled={c.locked}
+                        onPress={() => {
+                          setPicker(false);
+                          if (!on) router.replace(`/reader/${c.id}${query}`);
+                        }}
+                        style={({ pressed }) => [s.sheetRow, on ? s.sheetRowOn : pressed && s.sheetRowPressed]}
+                      >
+                        <View style={[s.sheetNum, on && s.sheetNumOn]}>
+                          <Text style={s.sheetNumText}>Ch {c.number}</Text>
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text style={[s.sheetCh, on && { color: colors.primaryDeep }, c.locked && { color: colors.inkSoft }]} numberOfLines={2}>
+                            {c.title}
+                          </Text>
+                          {c.locked && <Text style={s.sheetLocked}>Not included in your plan</Text>}
+                        </View>
+                        {!c.locked && kept[c.id]?.done && <Ionicons name="checkmark-circle" size={20} color={colors.done} accessibilityLabel="Done" />}
+                        {c.locked && <Ionicons name="lock-closed" size={16} color={colors.inkSoft} />}
+                        {c.hasAudio && !!c.seconds && (
+                          <View style={s.sheetAudio} accessible accessibilityLabel={`Audio length ${mmss(c.seconds)}`}>
+                            <Feather name="headphones" size={13} color={colors.primary} />
+                            <Text style={s.sheetTime}>{mmss(c.seconds)}</Text>
+                          </View>
+                        )}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ))}
+            </ScrollView>
+          )}
         </View>
       </Modal>
     </SafeAreaView>
@@ -903,6 +1430,8 @@ type PageProps = {
   hidden: boolean; // a SharpPage is showing in its place
   night: boolean;
   spot: Spot | null;
+  look: ReadAlongLook;
+  marks: Mark[]; // highlights
   mark: Study["watermark"];
   ratio?: number; // height / width of the picture, once loaded
   onError: () => void;
@@ -910,7 +1439,7 @@ type PageProps = {
 };
 
 // One page of the list, centred in its slot.
-const Page = memo(function Page({ index, url, audioOnly, tall, width, slotWidth, slotHeight, shrink, lift, hidden, night, spot, mark, ratio, onError, onRatio }: PageProps) {
+const Page = memo(function Page({ index, url, audioOnly, tall, width, slotWidth, slotHeight, shrink, lift, hidden, night, spot, look, marks, mark, ratio, onError, onRatio }: PageProps) {
   const size = { width, height: width * PAGE_RATIO };
   const slot = useAnimatedStyle(() => ({ height: typeof slotHeight === "number" ? slotHeight : slotHeight.value }));
   const scaled = useAnimatedStyle(() => ({ transform: [{ translateY: lift.value }, { scale: shrink.value }] }));
@@ -918,7 +1447,7 @@ const Page = memo(function Page({ index, url, audioOnly, tall, width, slotWidth,
     <Animated.View style={[s.slot, { width: slotWidth }, slot]}>
       <Animated.View style={[size, { flexShrink: 0 }, scaled]}>
         <View style={{ opacity: hidden ? 0 : 1 }}>
-          <Sheet size={size} night={night} spot={spot} mark={audioOnly ? null : mark} ratio={ratio}>
+          <Sheet size={size} night={night} spot={spot} look={look} marks={marks} mark={audioOnly ? null : mark} ratio={ratio}>
             {audioOnly ? (
               <Text style={[s.pageHead, tall && s.pageHeadTop, night && { color: colors.nightInk }]}>Listen to this chapter below.</Text>
             ) : url ? (
@@ -941,11 +1470,11 @@ const Page = memo(function Page({ index, url, audioOnly, tall, width, slotWidth,
   );
 });
 
-// The paper: shadow, curved corners, and on top of the picture the Read along
+// The paper: shadow, curved corners, and on top of the picture the highlights, the Read along
 // boxes, the night dim and the watermark (every page must carry one).
 // `scale` shrinks the fixed sizes when the paper itself is drawn small.
-function Sheet(p: { size: Size; scale?: number; night: boolean; spot: Spot | null; mark: Study["watermark"] | null; ratio?: number; children: React.ReactNode }) {
-  const { size, scale = 1, night, spot, mark, ratio } = p;
+function Sheet(p: { size: Size; scale?: number; night: boolean; spot: Spot | null; look: ReadAlongLook; marks: Mark[]; mark: Study["watermark"] | null; ratio?: number; children: React.ReactNode }) {
+  const { size, scale = 1, night, spot, look, marks, mark, ratio } = p;
   const round = { borderRadius: 9 * scale };
   return (
     <>
@@ -953,7 +1482,8 @@ function Sheet(p: { size: Size; scale?: number; night: boolean; spot: Spot | nul
       <View style={[s.sheetEdge, size, round, night && s.pageNight]}>
         <View style={[s.page, size, round, night && s.pageNight]}>
           {p.children}
-          {spot && <Highlight spot={spot} box={size} />}
+          {marks.length > 0 && !!ratio && <Marks marks={marks} box={size} ratio={ratio} />}
+          {spot && <SpokenMark spot={spot} look={look} box={size} />}
           {mark && <Watermark mark={mark} ratio={ratio} />}
           {night && <View pointerEvents="none" style={[StyleSheet.absoluteFill, s.nightDim]} />}
         </View>
@@ -993,10 +1523,12 @@ type SharpProps = {
   onReady: (index: number, size: string | null) => void;
   night: boolean;
   spot: Spot | null;
+  look: ReadAlongLook;
+  marks: Mark[];
   mark: Study["watermark"];
 };
 
-function SharpPage({ index, url, size, scale, ratio, live, swipe, step, fit, box, shown, onReady, night, spot, mark }: SharpProps) {
+function SharpPage({ index, url, size, scale, ratio, live, swipe, step, fit, box, shown, onReady, night, spot, look, marks, mark }: SharpProps) {
   useEffect(() => () => onReady(index, null), [index, onReady]);
   const px = PixelRatio.get();
   const follow = useAnimatedStyle(() => {
@@ -1011,7 +1543,7 @@ function SharpPage({ index, url, size, scale, ratio, live, swipe, step, fit, box
   const picture = { width, height, left: toPixel((size.width - width) / 2), top: toPixel((size.height - height) / 2) };
   return (
     <Animated.View style={[s.sharp, size, { opacity: shown ? 1 : 0 }, follow]}>
-      <Sheet size={size} scale={scale} night={night} spot={spot} mark={mark} ratio={ratio}>
+      <Sheet size={size} scale={scale} night={night} spot={spot} look={look} marks={marks} mark={mark} ratio={ratio}>
         <Image
           source={url}
           style={[s.sharp, picture]}
@@ -1055,7 +1587,7 @@ function Backdrop({ night }: { night: boolean }) {
 
 // Read along boxes, drawn on the page image. The image is fitted ("contain")
 // inside the page box, so work out where it really sits first.
-function Highlight({ spot, box }: { spot: Spot; box: { width: number; height: number } }) {
+function SpokenMark({ spot, look, box }: { spot: Spot; look: ReadAlongLook; box: { width: number; height: number } }) {
   const [pw, ph] = spot.size;
   const k = Math.min(box.width / pw, box.height / ph);
   const w = pw * k;
@@ -1068,8 +1600,8 @@ function Highlight({ spot, box }: { spot: Spot; box: { width: number; height: nu
   });
   return (
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-      <View style={[s.hlLine, place(spot.line)]} />
-      <View style={[s.hlWord, place(spot.word)]} />
+      {look.line && <View style={[s.spoken, place(spot.line), { backgroundColor: rgba(look.lineInk) }]} />}
+      <View style={[s.spoken, place(spot.word), { backgroundColor: rgba(look.wordInk) }]} />
     </View>
   );
 }
@@ -1140,6 +1672,9 @@ const pulse = {
   animationIterationCount: "infinite",
 } as const;
 
+// StyleSheet does not know transitions, so this one sits outside.
+const TAB_SLIDE = { transitionProperty: "left", transitionDuration: 260, transitionTimingFunction: cubicBezier(0.22, 1, 0.36, 1) } as const;
+
 const s = StyleSheet.create({
   top: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingVertical: 8 },
   // Shared "chip": bordered, softly filled, lifts on the brand shadow; presses in.
@@ -1169,11 +1704,12 @@ const s = StyleSheet.create({
   sheetEdge: { backgroundColor: colors.white, boxShadow: "0 1px 2px rgba(0,0,0,0.18), 0 2px 6px rgba(0,0,0,0.12)" },
   page: { backgroundColor: colors.white, overflow: "hidden", justifyContent: "center", padding: 0 },
   nightDim: { backgroundColor: "rgba(10,10,30,0.28)" },
-  hlLine: { position: "absolute", borderRadius: 2, backgroundColor: "rgba(83,82,237,0.14)" },
-  hlWord: { position: "absolute", borderRadius: 2, backgroundColor: "rgba(255,200,40,0.28)" },
-  backWrap: { position: "absolute", alignSelf: "center" },
+  spoken: { position: "absolute", borderRadius: 2 },
+  tools: { position: "absolute", top: 0, bottom: 0 },
+  backWrap: { position: "absolute", alignItems: "center", gap: 10 },
   backToAudio: { flexDirection: "row", gap: 7, height: 38, paddingHorizontal: 16, backgroundColor: colors.primary, borderColor: colors.primary },
   backToAudioText: { fontFamily: fonts.bodyBold, fontSize: 13, color: colors.white },
+  holdHint: { backgroundColor: colors.white, borderColor: "#c9caf9" },
   center: { flex: 1, alignItems: "center", justifyContent: "center", gap: 16, padding: 24 },
   pageNight: { backgroundColor: colors.nightCard },
   pageHead: { fontFamily: fonts.display, fontWeight: "700", fontSize: 16, color: colors.ink, marginBottom: 8 },
@@ -1194,6 +1730,9 @@ const s = StyleSheet.create({
   nextEyebrow: { fontFamily: fonts.bodyBold, fontSize: 11, letterSpacing: 0.8, textTransform: "uppercase", color: colors.primary },
   nextTitle: { fontFamily: fonts.display, fontWeight: "700", fontSize: 17, textAlign: "center" },
   nextBtn: { flexDirection: "row", gap: 6, height: 44, paddingHorizontal: 20, marginTop: 4, backgroundColor: colors.primary, borderColor: colors.primary },
+  nextLine: { alignSelf: "stretch", height: 1, marginVertical: 8, backgroundColor: colors.line },
+  doneBtn: { marginTop: 0, backgroundColor: colors.white, borderColor: "#c9caf9" },
+  doneBtnOn: { backgroundColor: colors.done, borderColor: colors.done },
   nextBtnText: { fontFamily: fonts.bodyBold, fontSize: 14, color: colors.white },
   nav: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   navBtn: { width: 50, height: 50 },
@@ -1201,8 +1740,22 @@ const s = StyleSheet.create({
   navOff: { opacity: 0.35, shadowOpacity: 0, elevation: 0 },
   count: { fontFamily: fonts.body, fontSize: 14 },
   sheet: { flex: 1, padding: 20, backgroundColor: colors.primarySofter },
-  sheetHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 16 },
-  sheetTitle: { fontFamily: fonts.display, fontWeight: "700", fontSize: 22, color: colors.ink },
+  sheetHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 14, marginBottom: 16 },
+  tabs: {
+    flex: 1, maxWidth: 360, flexDirection: "row", padding: 4, borderRadius: radius.pill,
+    borderWidth: 2, borderColor: "#c9caf9", backgroundColor: colors.white, // same line as the close button
+  },
+  tab: { flex: 1, height: 40, flexDirection: "row", gap: 6, alignItems: "center", justifyContent: "center", borderRadius: radius.pill },
+  tabTrack: { position: "absolute", top: 4, bottom: 4, left: 4, right: 4 },
+  tabPill: {
+    position: "absolute", top: 0, bottom: 0, width: "50%", borderRadius: radius.pill, backgroundColor: colors.primary,
+    boxShadow: "0 3px 8px rgba(83,82,237,0.28)",
+  },
+  tabText: { fontFamily: fonts.bodyBold, fontSize: 14, color: colors.primaryDeep },
+  noMarks: { fontFamily: fonts.body, fontSize: 15, lineHeight: 22, textAlign: "center", color: colors.inkSoft, padding: 28 },
+  markRow: { flexDirection: "row", alignItems: "center" },
+  markPage: { fontFamily: fonts.body, fontSize: 12, color: colors.inkSoft, marginTop: 2 },
+  markBin: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
   sheetGroup: {
     marginBottom: 14, padding: 6, borderRadius: radius.lg,
     borderWidth: 1, borderColor: colors.line, backgroundColor: colors.white,

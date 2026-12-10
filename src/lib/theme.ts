@@ -13,6 +13,7 @@ export const colors = {
   sun: "#ffd452",
   coral: "#ff6b6b",
   mint: "#6fd3a4",
+  done: "#1f9d63", // finished chapters; mint is too light on white
   white: "#ffffff",
   night: "#111127",
   nightCard: "#1c1c3a",

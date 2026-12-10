@@ -1,19 +1,24 @@
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { File } from "expo-file-system";
 import { ApiError, errorText } from "../lib/api";
 import { getAudioUrls } from "../lib/library";
 import { EXPIRED_MSG, isSaved, lockAudio, openSaved, readSync, unlockAudio } from "../lib/offline";
-import { spotAt, wordAt, type Spot, type Sync } from "../lib/readAlong";
+import { SPEEDS, getAudioAt, getSpeed, saveSpeed, setAudioAt } from "../lib/progress";
+import { spotAt, wordAt, wordNear, type Spot, type Sync } from "../lib/readAlong";
 import Animated, { FadeIn, FadeInDown } from "react-native-reanimated";
 import { ORIENTATIONS, useScreen } from "../lib/screen";
 import { colors, fonts, houseEasing, radius, shadow } from "../lib/theme";
 import { LogoSpinner } from "./Logo";
 
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const MENU_W = 168;
+const SAVE_EVERY = 5; // seconds of audio
+const THUMB = 15;
+
+// playAt: plays from the word at a point of the page (fractions). false = no spoken word there.
+export type AudioHandle = { playAt: (page: number, point: { x: number; y: number }) => Promise<boolean> };
 
 export const mmss = (t: number) => {
   const s = Math.max(0, Math.floor(t));
@@ -32,7 +37,7 @@ type ReadAlongProps = { readAlong: boolean; onSpot: (spot: Spot | null) => void 
 // icon's green dot. The player must stay mounted while folded or the audio stops.
 type FoldProps = { onMinimise: () => void; onPlaying: (yes: boolean) => void };
 // compact: one thin row, for a sideways phone.
-type Props = { chapterId: string; title: string; night?: boolean; compact: boolean; onAvailable: (yes: boolean) => void } & ReadAlongProps & FoldProps;
+type Props = { chapterId: string; title: string; night?: boolean; compact: boolean; onAvailable: (yes: boolean) => void; ref?: Ref<AudioHandle> } & ReadAlongProps & FoldProps;
 
 async function loadSync(chapterId: string, url: string): Promise<Sync> {
   let res = await fetch(url);
@@ -46,7 +51,7 @@ async function loadSync(chapterId: string, url: string): Promise<Sync> {
   return res.json();
 }
 
-export function AudioPlayer({ chapterId, title, night, compact, readAlong, onAvailable, onSpot, onMinimise, onPlaying }: Props) {
+export function AudioPlayer({ chapterId, title, night, compact, readAlong, onAvailable, onSpot, onMinimise, onPlaying, ref }: Props) {
   const [uri, setUri] = useState<string | null>(null);
   const [syncUrl, setSyncUrl] = useState<string | null>(null);
   const [sync, setSync] = useState<Sync | null>(null);
@@ -108,13 +113,13 @@ export function AudioPlayer({ chapterId, title, night, compact, readAlong, onAva
       </View>
     );
   }
-  return <Player uri={uri} title={title} night={night} compact={compact} sync={sync} readAlong={readAlong} onSpot={onSpot} onMinimise={onMinimise} onPlaying={onPlaying} />;
+  return <Player ref={ref} chapterId={chapterId} uri={uri} title={title} night={night} compact={compact} sync={sync} readAlong={readAlong} onSpot={onSpot} onMinimise={onMinimise} onPlaying={onPlaying} />;
 }
 
 // Keeps playing in the background with lock-screen controls (app.json enables
 // background playback; full check needs a dev build, Expo Go is limited).
-type PlayerProps = { uri: string; title: string; night?: boolean; compact: boolean; sync: Sync | null } & ReadAlongProps & FoldProps;
-function Player({ uri, title, night, compact, sync, readAlong, onSpot, onMinimise, onPlaying }: PlayerProps) {
+type PlayerProps = { ref?: Ref<AudioHandle>; chapterId: string; uri: string; title: string; night?: boolean; compact: boolean; sync: Sync | null } & ReadAlongProps & FoldProps;
+function Player({ ref, chapterId, uri, title, night, compact, sync, readAlong, onSpot, onMinimise, onPlaying }: PlayerProps) {
   const player = useAudioPlayer(uri, { updateInterval: 500 });
   const status = useAudioPlayerStatus(player);
   const [speed, setSpeed] = useState(1);
@@ -161,9 +166,80 @@ function Player({ uri, title, night, compact, sync, readAlong, onSpot, onMinimis
     if (active) return () => onSpot(null); // turned off, or left the chapter
   }, [active, onSpot]);
 
-  const skip = (d: number) => player.seekTo(Math.min(Math.max(0, status.currentTime + d), status.duration || 0));
+  // Continue where the student stopped. `pos` is what gets saved: it follows the audio
+  // only while playing, so the 0:00 of a fresh player never replaces the real place.
+  const pos = useRef(0);
+  const kept = useRef(0); // last saved
+  const restored = useRef(false);
+  const ready = useRef(false); // at the saved place, or the student moved it first
+  const keep = () => {
+    if (pos.current === kept.current) return;
+    kept.current = pos.current;
+    setAudioAt(chapterId, pos.current).catch(() => {});
+  };
+  useEffect(() => {
+    if (!status.isLoaded || restored.current) return;
+    restored.current = true;
+    getSpeed().then((v) => {
+      setSpeed(v);
+      player.setPlaybackRate(v);
+    });
+    getAudioAt(chapterId)
+      .then(async (at) => {
+        if (ready.current || at < 1 || (player.duration && at > player.duration - SAVE_EVERY)) return; // finished: from the start
+        pos.current = kept.current = at;
+        await player.seekTo(at, 0, 0);
+      })
+      .catch(() => {})
+      .finally(() => (ready.current = true));
+  }, [status.isLoaded, player, chapterId]);
+  useEffect(() => {
+    if (!status.playing) return keep(); // paused or ended
+    if (!ready.current) return;
+    pos.current = status.currentTime;
+    if (Math.abs(pos.current - kept.current) >= SAVE_EVERY) keep();
+  }, [status.playing, status.currentTime]); // eslint-disable-line react-hooks/exhaustive-deps -- keep only uses refs
+  useEffect(() => () => keep(), []); // eslint-disable-line react-hooks/exhaustive-deps -- on leaving the chapter
+
+  // Exact (0, 0): an iPhone may otherwise land seconds away.
+  const seek = async (to: number) => {
+    const t = Math.min(Math.max(0, to), status.duration || Infinity);
+    ready.current = true;
+    pos.current = t;
+    await player.seekTo(t, 0, 0);
+    keep();
+  };
+  const skip = (d: number) => void seek(status.currentTime + d).catch(() => {});
+  const toggle = async () => {
+    if (status.playing) return player.pause();
+    if (status.duration && status.currentTime >= status.duration - 0.5) await seek(0).catch(() => {}); // play it again
+    player.play();
+  };
+  useImperativeHandle(ref, () => ({
+    playAt: async (page, point) => {
+      const i = sync ? wordNear(sync.words, page, point) : -1;
+      if (!sync || i < 0) return false;
+      await seek(sync.words[i][0]);
+      started.current = true;
+      onSpot(spotAt(sync, i)); // now, so the page doesn't first jump back to the old word
+      player.play();
+      return true;
+    },
+  }));
+
+  // While the bar is dragged the time follows the finger; the audio moves once, on release.
+  const [dragT, setDragT] = useState<number | null>(null);
+  const shownT = dragT ?? status.currentTime;
+  const drop = (t: number) => {
+    setDragT(t);
+    seek(t)
+      .catch(() => {})
+      .finally(() => setDragT((d) => (d === t ? null : d))); // else already dragging again
+  };
+
   const pickSpeed = (v: number) => {
     setSpeed(v);
+    saveSpeed(v);
     player.setPlaybackRate(v);
     setMenuAt(null);
   };
@@ -172,11 +248,10 @@ function Player({ uri, title, night, compact, sync, readAlong, onSpot, onMinimis
   const openMenu = () =>
     speedBtn.current?.measureInWindow((x, y, w) => setMenuAt({ right: win.width - (x + w), bottom: win.height - y + 8 }));
 
-  const pct = status.duration ? status.currentTime / status.duration : 0;
   const ink = night ? colors.nightInk : colors.ink;
   const soft = night ? "#a3a3cc" : colors.inkSoft;
 
-  const now = <Text style={{ color: ink }}>{mmss(status.currentTime)}</Text>;
+  const now = <Text style={{ color: ink }}>{mmss(shownT)}</Text>;
   const down = <DownBtn label="Minimise audio player" onPress={onMinimise} night={night} />;
   const speedPill = (
     <Pressable
@@ -200,16 +275,14 @@ function Player({ uri, title, night, compact, sync, readAlong, onSpot, onMinimis
     </Pressable>
   );
   const track = (
-    <View style={[s.track, compact && s.trackCompact, night && { backgroundColor: "#2c2c55" }]}>
-      <View style={[s.fill, { width: `${pct * 100}%` }]} />
-    </View>
+    <SeekBar time={shownT} duration={status.duration || 0} night={night} compact={compact} onDrag={setDragT} onDrop={drop} onStep={skip} />
   );
   const controls = (
     <View style={[s.controls, compact && { gap: 8 }]}>
       <SkipBtn dir={-1} onPress={() => skip(-10)} night={night} compact={compact} />
       <Pressable
         style={({ pressed }) => [s.play, compact && s.playCompact, pressed && { backgroundColor: colors.primaryDeep, transform: [{ scale: 0.93 }] }]}
-        onPress={() => (status.playing ? player.pause() : player.play())}
+        onPress={toggle}
         accessibilityLabel={status.playing ? "Pause" : "Play"}
       >
         <Ionicons name={status.playing ? "pause" : "play"} size={compact ? 22 : 26} color={colors.white} style={!status.playing && { marginLeft: 3 }} />
@@ -286,6 +359,51 @@ function Player({ uri, title, night, compact, sync, readAlong, onSpot, onMinimis
   );
 }
 
+type SeekProps = {
+  time: number;
+  duration: number;
+  night?: boolean;
+  compact: boolean;
+  onDrag: (time: number | null) => void; // null = the drag was cancelled
+  onDrop: (time: number) => void;
+  onStep: (seconds: number) => void; // screen readers
+};
+function SeekBar({ time, duration, night, compact, onDrag, onDrop, onStep }: SeekProps) {
+  const [width, setWidth] = useState(0);
+  const start = useRef(0); // finger's page position minus its place on the bar
+  const part = duration ? Math.min(1, time / duration) : 0;
+  const room = Math.max(1, width - THUMB);
+  const timeAt = (x: number) => Math.min(1, Math.max(0, (x - THUMB / 2) / room)) * duration;
+
+  return (
+    <View
+      style={[s.seek, compact && s.trackCompact]}
+      onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
+      onStartShouldSetResponder={() => duration > 0}
+      onResponderTerminationRequest={() => false}
+      onResponderGrant={(e) => {
+        start.current = e.nativeEvent.pageX - e.nativeEvent.locationX;
+        onDrag(timeAt(e.nativeEvent.locationX));
+      }}
+      onResponderMove={(e) => onDrag(timeAt(e.nativeEvent.pageX - start.current))}
+      onResponderRelease={(e) => onDrop(timeAt(e.nativeEvent.pageX - start.current))}
+      onResponderTerminate={() => onDrag(null)}
+      accessible
+      accessibilityRole="adjustable"
+      accessibilityLabel="Audio position"
+      accessibilityValue={{ text: `${mmss(time)} of ${mmss(duration)}` }}
+      accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+      onAccessibilityAction={(e) => onStep(e.nativeEvent.actionName === "increment" ? 10 : -10)}
+    >
+      {/* Not touchable, so the finger's place is always measured on the bar itself. */}
+      <View pointerEvents="none" style={[s.track, night && { backgroundColor: "#2c2c55" }]}>
+        <View style={[s.fill, { width: part * room + THUMB / 2 }]} />
+      </View>
+      <View pointerEvents="none" style={[s.thumb, { left: part * room }]} />
+    </View>
+  );
+}
+
 export function DownBtn({ label, onPress, night }: { label: string; onPress: () => void; night?: boolean }) {
   return (
     <Pressable
@@ -342,6 +460,9 @@ const s = StyleSheet.create({
   eyebrow: { fontFamily: fonts.bodyBold, fontSize: 11, letterSpacing: 0.8, textTransform: "uppercase", color: colors.primary },
   title: { fontFamily: fonts.display, fontWeight: "700", fontSize: 14, lineHeight: 19 },
   time: { fontFamily: fonts.bodyBold, fontSize: 12 },
+  // Tall enough for a finger; the margins give the extra height back to the layout.
+  seek: { height: 29, marginVertical: -12, justifyContent: "center" },
+  thumb: { position: "absolute", top: 7, width: THUMB, height: THUMB, borderRadius: radius.pill, backgroundColor: colors.primary, borderWidth: 2, borderColor: colors.white },
   track: { height: 5, borderRadius: radius.pill, backgroundColor: colors.primarySoft, overflow: "hidden" },
   fill: { height: 5, borderRadius: radius.pill, backgroundColor: colors.primary },
   controls: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 16 },

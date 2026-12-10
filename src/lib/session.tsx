@@ -5,9 +5,11 @@ import * as WebBrowser from "expo-web-browser";
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { Alert, AppState } from "react-native";
 import { ApiError, api, clearTokens, getRefreshToken, saveTokens, setSignedOutHandler, type Tokens } from "./api";
+import { clearMarks, sendMarks, unsentMarks } from "./highlights";
 import { clearStudyCache, loadBooks, type Book, type User } from "./library";
 import { startOffline, verifySaved, wipeOffline } from "./offline";
 import { syncProgress } from "./progress";
+import { clearKept, openKept, sendKept, unsentKept } from "./study";
 import { lastChecked, readSnapshot, saveSnapshot, vaultEra } from "./vault";
 
 type LoginResult = "ok" | "bad" | "cancelled";
@@ -45,6 +47,14 @@ const askLogoutOthers = () =>
     ])
   );
 
+const askLoseUnsent = () =>
+  new Promise<boolean>((resolve) =>
+    Alert.alert("Not everything is saved yet", "Some highlights, bookmarks or finished chapters haven't reached your account. If you log out now they will be lost. Connect to the internet first to keep them.", [
+      { text: "Stay logged in", style: "cancel", onPress: () => resolve(false) },
+      { text: "Log out anyway", style: "destructive", onPress: () => resolve(true) },
+    ])
+  );
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [ready, setReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
@@ -57,6 +67,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     // First, so a reply still on its way can't sign the student back in.
     await wipeOffline().catch(() => {}); // a file that won't delete must not block the logout
     await clearTokens();
+    await clearMarks();
+    await clearKept();
     await AsyncStorage.clear();
     clearStudyCache();
   }, []);
@@ -76,6 +88,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const [list] = await Promise.all([loadBooks(), syncProgress().catch(() => {})]);
       if (era !== vaultEra()) return; // signed out meanwhile
       setBooks(list);
+      void sendMarks(); // highlights made without internet
       void saveSnapshot("library", { user: u, books: list }, era);
       verifySaved(list).catch(() => {}); // no answer = tried again next time
     }
@@ -102,6 +115,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     (async () => {
       try {
         await startOffline();
+        await openKept();
         if (!(await getRefreshToken())) return;
         // Open with the copy on the phone, then ask the server.
         const copy = await readSnapshot<{ user: User; books: Book[] }>("library");
@@ -118,6 +132,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     })();
     const sub = AppState.addEventListener("change", async (state) => {
       if (state !== "active" || !(await getRefreshToken())) return;
+      void sendMarks();
+      void sendKept();
       if (stale || Date.now() - (await lastChecked()) > RECHECK_MS) await refresh();
     });
     return () => sub.remove();
@@ -199,6 +215,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     },
 
     async signOut() {
+      await Promise.all([sendMarks(), sendKept()]); // logging out wipes the phone
+      const unsent = (await unsentMarks().catch(() => 0)) + (await unsentKept());
+      if (unsent > 0 && !(await askLoseUnsent())) return;
       const refreshToken = await getRefreshToken();
       // Frees this phone's device slot; signs out locally even if offline.
       await api("/api/auth/logout", { body: { refreshToken } }).catch(() => {});

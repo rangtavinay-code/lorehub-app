@@ -29,3 +29,20 @@ export function spotAt(sync: Sync, index: number): Spot | null {
   const [, ...lineBox] = sync.lines[line];
   return { page, size: sync.pages[page], line: lineBox, word: box };
 }
+
+const NEAR_X = 0.03; // of the page's width: covers a short word the audio didn't match
+
+/** Index of the word at a point of the page (fractions), or -1. */
+export function wordNear(words: Sync["words"], page: number, p: { x: number; y: number }): number {
+  let best = -1;
+  let least = Infinity;
+  words.forEach(([, , on, , x, y, w, h], i) => {
+    if (on !== page) return;
+    const dx = Math.max(x - p.x, p.x - (x + w), 0);
+    const dy = Math.max(y - p.y, p.y - (y + h), 0);
+    if (dx > NEAR_X || dy > h / 2 || dx + dy >= least) return;
+    best = i;
+    least = dx + dy;
+  });
+  return best;
+}

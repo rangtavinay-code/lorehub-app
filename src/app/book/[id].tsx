@@ -3,6 +3,7 @@ import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { BookProgress } from "../../components/BookProgress";
 import { LogoSpinner } from "../../components/Logo";
 import { Cover } from "../../components/Cover";
 import { SaveChapter, SavePart } from "../../components/SaveButton";
@@ -12,6 +13,7 @@ import { formatDate, loadStudy, partLabel, type Part, type Variant } from "../..
 import type { Scope } from "../../lib/offline";
 import { useScreen } from "../../lib/screen";
 import { useSession } from "../../lib/session";
+import { useKept } from "../../lib/study";
 import { colors, fonts, radius, shadow } from "../../lib/theme";
 
 // One screen, two steps on a variant book (same as the website):
@@ -57,6 +59,7 @@ export default function BookPage() {
         <Text style={s.title}>{book.title}</Text>
         <Text style={s.sub}>{variant ? variant.title : book.subtitle}</Text>
         {book.accessTill && <Text style={s.till}>Access till {formatDate(book.accessTill)}</Text>}
+        <BookProgress key={variant?.id} book={book} variantId={variant?.id} />
       </View>
     </Rise>
   );
@@ -168,6 +171,7 @@ function VariantList({ bookId, variants }: { bookId: string; variants: Variant[]
 }
 
 function PartList({ parts, inVariant, query, scope }: { parts: Part[]; inVariant: boolean; query: string; scope: Scope }) {
+  const kept = useKept();
   if (parts.length === 0) return <Body style={{ textAlign: "center" }}>Chapters are being added. Check back soon.</Body>;
   return parts.map((part, pi) => (
     <Rise key={part.id} i={pi + 1} style={s.part}>
@@ -197,6 +201,7 @@ function PartList({ parts, inVariant, query, scope }: { parts: Part[]; inVariant
                 </Text>
               )}
             </View>
+            {!c.locked && kept[c.id]?.done && <Ionicons name="checkmark-circle" size={22} color={colors.done} accessibilityLabel="Done" />}
             {c.locked && <Ionicons name="lock-closed" size={18} color={colors.inkSoft} />}
             <SaveChapter chapter={c} scope={scope} />
           </Pressable>

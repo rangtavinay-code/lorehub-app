@@ -43,7 +43,7 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "lint": "expo lint",
-    "test": "node --test src/lib/offlineRules.test.ts"
+    "test": "node --test src/lib/offlineRules.test.ts src/lib/highlightRules.test.ts src/lib/studyRules.test.ts"
   },
   "private": true
 }

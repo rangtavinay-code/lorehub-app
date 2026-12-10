@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Alert, FlatList, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import Animated, { ZoomIn } from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
+import { BookProgress } from "../../components/BookProgress";
 import { Cover } from "../../components/Cover";
 import { LogoMark } from "../../components/Logo";
 import { Body, Button, H1, Rise } from "../../components/ui";
@@ -100,6 +101,7 @@ export default function Library() {
                     <Text style={s.chipText}>Access till {formatDate(item.accessTill)}</Text>
                   </View>
                 )}
+                <BookProgress book={item} />
                 <View style={{ marginTop: "auto" }}>
                   <Button label="Continue" onPress={() => continueBook(item)} />
                 </View>
