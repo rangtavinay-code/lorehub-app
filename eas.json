@@ -1,0 +1,15 @@
+{
+  "cli": { "appVersionSource": "local" },
+  "build": {
+    "preview": {
+      "distribution": "internal",
+      "android": { "buildType": "apk" },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api.lorehub.in",
+        "EXPO_PUBLIC_MEDIA_URL": "https://media.lorehub.in",
+        "EXPO_PUBLIC_SUPABASE_URL": "https://hpmwykcupktsmsksalev.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhwbXd5a2N1cGt0c21za3NhbGV2Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI1NzYyNjMsImV4cCI6MjA5ODE1MjI2M30.SI26K2qk9LOz8Y9W9pDT0tL7bvZQqG8Ss9SoDmb_rto"
+      }
+    }
+  }
+}
