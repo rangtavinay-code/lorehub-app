@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  DEFAULTS, MAX_POINTS, UNIT, adjust, between, gripAt, gripsOf, upDown, markAt, mergeMarks, pack, pathLine, place, pull, restyle, stroke, toPage, toScreen, whole,
+  DEFAULTS, MAX_POINTS, RING, UNIT, adjust, between, gripAt, gripsOf, upDown, markAt, mergeMarks, pack, pathLine, place, pull, pillGap, restyle, ringSpots, stroke, toPage, toScreen, whole,
   type Ink, type Mark,
 } from "./highlightRules.ts";
 
@@ -161,4 +161,40 @@ test("unsent changes win over the server's list", () => {
   const out = mergeMarks(server, local, new Set(["edited", "deleted", "added"]));
   assert.deepEqual(out.map((m) => m.id).sort(), ["added", "edited", "same"]);
   assert.equal(out.find((m) => m.id === "edited")?.note, "new");
+});
+
+test("the tool ring stays on screen, faces inward and keeps its buttons apart", () => {
+  const dot = { w: 44, h: 44 };
+  const pill = (n: number) => ({ w: n * 40 + 4, h: 44 });
+  // The real rings: main, pens, colours.
+  const layouts = [[[dot, dot, pill(2), dot]], [[pill(3)], [pill(2)]], [[pill(3)], Array(6).fill(dot), Array(6).fill(dot)]];
+  const check = (area: { w: number; h: number }, x: number, y: number, rings: typeof layouts[number]) => {
+    const spots = ringSpots({ x, y }, rings, area);
+    assert.deepEqual(spots.map((r) => r.length), rings.map((r) => r.length));
+    const all = spots.flat().map((q, i) => ({ q, p: rings.flat()[i] }));
+    for (const [i, { q, p }] of all.entries()) {
+      assert.ok(q.x - p.w / 2 >= RING.pad - 0.5 && q.x + p.w / 2 <= area.w - RING.pad + 0.5, `off the side from ${x},${y}`);
+      assert.ok(q.y - p.h / 2 >= RING.pad - 0.5 && q.y + p.h / 2 <= area.h - RING.pad + 0.5, `off the top or bottom from ${x},${y}`);
+      assert.ok(pillGap(q, p, { x, y }, { w: 56, h: 56 }) >= 3.5, `on the button at ${x},${y}`);
+      for (const o of all.slice(i + 1)) assert.ok(pillGap(q, p, o.q, o.p) >= 3.5, `crowded at ${x},${y}`);
+    }
+    return spots;
+  };
+  const phone = { w: 390, h: 700 };
+  const m = 34; // the round button's middle is kept this far from the edges
+  const spots = [
+    [m, m], [phone.w - m, m], [m, phone.h - m], [phone.w - m, phone.h - m], // corners
+    [phone.w / 2, m], [m, phone.h / 2], [phone.w - m, phone.h / 2], [phone.w / 2, phone.h - m], // edges
+    [phone.w / 2, phone.h / 2], [120, 260], // middle
+  ];
+  for (const [x, y] of spots) for (const rings of layouts) check(phone, x, y, rings);
+  // Close to the button when there is room: the first arc at the shortest radius.
+  const [first] = check(phone, phone.w / 2, phone.h / 2, layouts[0])[0];
+  near(Math.hypot(first.x - phone.w / 2, first.y - phone.h / 2), RING.radius, 1e-6);
+  // Near the right edge it opens to the left.
+  const right = check(phone, phone.w - m, phone.h / 2, layouts[0])[0];
+  assert.ok(right.reduce((sum, q) => sum + q.x, 0) / right.length < phone.w - m - 30);
+  // A sideways phone still fits the main and pen rings.
+  const wide = { w: 800, h: 300 };
+  for (const [x, y] of [[m, m], [wide.w - m, wide.h - m], [wide.w / 2, m]]) for (const rings of layouts.slice(0, 2)) check(wide, x, y, rings);
 });

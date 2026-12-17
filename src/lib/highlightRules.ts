@@ -232,3 +232,64 @@ export const mergeMarks = (server: Mark[], local: Mark[], unsent: Set<string>) =
   ...server.filter((m) => !unsent.has(m.id)),
   ...local.filter((m) => unsent.has(m.id)),
 ];
+
+// ---- The ring of tool buttons ----
+
+export type Pill = { w: number; h: number }; // a round button, or a "sausage" of several, always lying flat
+export type RingSize = { radius: number; ring: number; gap: number; pad: number; button: number };
+// radius: the first arc's distance from the big button's middle; ring: from one arc to the next;
+// gap: between neighbours on an arc; pad: from the area's edges; button: the big button's half.
+export const RING: RingSize = { radius: 70, ring: 52, gap: 8, pad: 6, button: 28 };
+const CLEAR = 4; // the least space left between any two of them
+
+/** How far apart two flat pills are (0 or less = touching). A pill is a line with round ends. */
+export function pillGap(a: Point, pa: Pill, b: Point, pb: Pill) {
+  const dx = Math.max(0, Math.abs(a.x - b.x) - (pa.w - pa.h) / 2 - (pb.w - pb.h) / 2);
+  return Math.hypot(dx, a.y - b.y) - pa.h / 2 - pb.h / 2;
+}
+
+/**
+ * Where the tool buttons go around the big round one at c: one arc per list, each further
+ * out, all facing the open part of the area. Spots are middles. Nothing past the area's
+ * edges, on the big button or on another. The smallest radius that fits wins, then the
+ * smallest turn away from "straight at the middle of the area".
+ */
+export function ringSpots(c: Point, rings: Pill[][], area: { w: number; h: number }, size: RingSize = RING): Point[][] {
+  const { radius, ring, gap, pad, button } = size;
+  const all = rings.flat();
+  const fits = (spots: Point[][]) => {
+    const flat = spots.flat();
+    return flat.every((q, i) => {
+      const p = all[i];
+      if (q.x - p.w / 2 < pad || q.x + p.w / 2 > area.w - pad || q.y - p.h / 2 < pad || q.y + p.h / 2 > area.h - pad) return false;
+      if (pillGap(q, p, c, { w: button * 2, h: button * 2 }) < CLEAR) return false;
+      for (let j = i + 1; j < flat.length; j++) if (pillGap(q, p, flat[j], all[j]) < CLEAR) return false;
+      return true;
+    });
+  };
+  const base = Math.atan2(area.h / 2 - c.y, area.w / 2 - c.x);
+  // Laid out by width along each arc, centred on the facing direction.
+  const arcs = (r0: number, apart: number, turn: number) =>
+    rings.map((pills, k) => {
+      const r = r0 + k * apart;
+      let along = -(pills.reduce((sum, p) => sum + p.w, 0) + gap * (pills.length - 1)) / 2;
+      return pills.map((p) => {
+        const a = base + turn + (along + p.w / 2) / r;
+        along += p.w + gap;
+        return { x: c.x + r * Math.cos(a), y: c.y + r * Math.sin(a) };
+      });
+    });
+  // A flat sausage on a slanted arc reaches the next arc, so arcs may also move apart.
+  for (let r = radius; r <= radius + 200; r += 8)
+    for (let apart = ring; apart <= ring + (rings.length > 1 ? 48 : 0); apart += 12)
+      for (let t = 0; t <= 90; t += 6)
+        for (const turn of t ? [t, -t] : [0]) {
+          const spots = arcs(r, apart, (turn * Math.PI) / 180);
+          if (fits(spots)) return spots;
+        }
+  // ponytail: nothing fits (phone held sideways, big ring in a corner): squeeze the nearest arcs inside
+  return arcs(radius, ring, 0).map((a, k) => a.map((q, i) => {
+    const p = rings[k][i];
+    return { x: limit(q.x, pad + p.w / 2, area.w - pad - p.w / 2), y: limit(q.y, pad + p.h / 2, area.h - pad - p.h / 2) };
+  }));
+}

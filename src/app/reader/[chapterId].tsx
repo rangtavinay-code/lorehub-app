@@ -1191,7 +1191,6 @@ function Reader() {
               width={width}
               height={mini ? area : area - bottom}
               foot={mini ? insets.bottom + EDGE + 62 : 6}
-              short={landscape}
               hint={hint}
               night={night}
               canUndo={canUndo}

@@ -202,12 +202,12 @@ export type MarkTool = {
   style: MarkStyle;
   color: string;
   free: boolean; // marker and underline follow the finger instead of staying level
-  left: boolean; // the strip with the tools is on the left
+  at: { x: number; y: number } | null; // the round tools button, as parts of the reading area; null = top right
   sizes: Record<MarkStyle, number>; // each style keeps its own
 };
 const styles: MarkStyle[] = ["marker", "underline", "box"];
 const sizesFrom = (size: (style: MarkStyle) => number) => Object.fromEntries(styles.map((k) => [k, size(k)])) as MarkTool["sizes"];
-export const DEFAULT_TOOL: MarkTool = { style: "marker", color: MARK_COLORS[0].hex, free: false, left: false, sizes: sizesFrom((k) => DEFAULTS[k].size) };
+export const DEFAULT_TOOL: MarkTool = { style: "marker", color: MARK_COLORS[0].hex, free: false, at: null, sizes: sizesFrom((k) => DEFAULTS[k].size) };
 export const inkOf = (t: MarkTool): Ink => ({ style: t.style, color: t.color, size: t.sizes[t.style], alpha: DEFAULTS[t.style].alpha });
 export const getTool = async (): Promise<MarkTool> => {
   try {
@@ -216,7 +216,7 @@ export const getTool = async (): Promise<MarkTool> => {
       style: styles.find((k) => k === t?.style) ?? DEFAULT_TOOL.style,
       color: MARK_COLORS.find((c) => c.hex === t?.color)?.hex ?? DEFAULT_TOOL.color,
       free: t?.free === true,
-      left: t?.left === true,
+      at: [t?.at?.x, t?.at?.y].every((n) => typeof n === "number" && n >= 0 && n <= 1) ? { x: t!.at!.x, y: t!.at!.y } : null,
       sizes: sizesFrom((k) => {
         const n = t?.sizes?.[k];
         return Number.isFinite(n) ? limit(n!, ...LIMITS[k]) : DEFAULTS[k].size;

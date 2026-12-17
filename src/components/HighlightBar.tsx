@@ -1,12 +1,12 @@
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { useEffect, useState } from "react";
 import { KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, TextInput, View, type LayoutChangeEvent } from "react-native";
-import { GestureDetector, usePanGesture } from "react-native-gesture-handler";
-import Animated, { FadeIn, useAnimatedReaction, useAnimatedStyle, useSharedValue, withTiming, type SharedValue } from "react-native-reanimated";
+import { GestureDetector, useExclusiveGestures, usePanGesture, useTapGesture } from "react-native-gesture-handler";
+import Animated, { FadeIn, ReduceMotion, useAnimatedReaction, useAnimatedStyle, useSharedValue, withDelay, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
 import Svg, { Path } from "react-native-svg";
 import { scheduleOnRN } from "react-native-worklets";
-import { LIMITS, gripsOf, limit, toScreen, type Frame, type Ink, type Mark, type MarkStyle, type Point } from "../lib/highlightRules";
-import { MARK_COLORS, NOTE_MAX, inkOf, type MarkTool } from "../lib/highlights";
+import { LIMITS, limit, ringSpots, toScreen, type Frame, type Ink, type Mark, type MarkStyle, type Point } from "../lib/highlightRules";
+import { MARK_COLORS, NOTE_MAX, type MarkTool } from "../lib/highlights";
 import { ORIENTATIONS } from "../lib/screen";
 import { colors, fonts, houseEasing, radius, shadow } from "../lib/theme";
 import { Stroke, type Live } from "./Highlights";
@@ -17,16 +17,28 @@ const TOOLS: { style: MarkStyle; label: string }[] = [
   { style: "underline", label: "Underline" },
   { style: "box", label: "Box" },
 ];
-const STRIP = 54; // width
-const GAP = 6; // strip to the screen's edge, cards to the strip and to the edges
-const BESIDE = STRIP + GAP * 2; // what the strip takes from the page's width
-const CLEAR = 24; // strip to a handle, so a thumb can take it
+const SIZE = 56; // the round button, as big as the audio one
+const SEG = 40; // one choice in a round button or a "sausage" of several
+const EDGE = 2; // the border around them
+const GAP = 6;
+const KEEP = SIZE / 2 + GAP; // the button's middle stays this far inside the reading area
+// Never: the motion is the point of this control, and the user's own PC reports "reduce motion".
+const SPRING = { damping: 14, stiffness: 180, mass: 0.8, reduceMotion: ReduceMotion.Never };
+const FOLD_MS = 150;
+const SIZE_STEPS = 6; // − and + go from the smallest size to the biggest in this many taps
 const AWAY = { transform: [{ translateX: -9999 }, { translateY: 0 }] }; // out of sight and out of reach
 
-export type Card = "pens" | "ink" | null;
+export type Card = "ink" | null; // the colour card of the selected highlight
+type Level = "main" | "pens" | "ink";
+// One choice. Without onPress it only shows something (the size).
+type Seg = { key: string; label: string; on?: boolean; off?: boolean; filled?: boolean; state?: "radio"; onPress?: () => void; body: React.ReactNode };
+// A round button (one choice) or a "sausage" of choices that belong together.
+type Item = { key: string; label?: string; segs: Seg[] };
+const widthOf = (it: Item) => it.segs.length * SEG + EDGE * 2;
 
-// Highlight tools. The strip on the side is for the next drawing. Beside the selected
-// highlight a small menu changes only that one. One card is open at most.
+// Highlight tools. A round button the student can drag anywhere; a tap springs round
+// buttons out of it, in arcs that face the open part of the screen. Beside the selected
+// highlight a small menu changes only that one.
 type Props = {
   card: Card;
   onCard: (card: Card) => void;
@@ -35,12 +47,11 @@ type Props = {
   anchor: Mark | null; // the selected one as saved, so the card stands still while its size slides
   frame: SharedValue<Frame | null>; // of the selected one's page
   shape: SharedValue<Live | null>; // being drawn or moved: the menu hides
-  aim: SharedValue<Point | null>; // finger down: the strip fades
+  aim: SharedValue<Point | null>; // finger down: the ring folds away
   pageWidth: number; // for the real size in the sample
   width: number; // reading area
   height: number;
   foot: number; // kept free at the bottom for the page count and the round icon
-  short: boolean; // phone held sideways
   hint: boolean;
   night: boolean;
   canUndo: boolean;
@@ -56,94 +67,208 @@ type Props = {
 };
 export function HighlightBar(p: Props) {
   const { card, tool, selected, anchor, frame, shape, aim, night, width, height, foot } = p;
-  const { left } = tool;
   const [note, setNote] = useState<string | null>(null); // null = note editor closed
   const ink = night ? colors.nightInk : colors.ink;
   const btnInk = night ? colors.nightInk : colors.primaryDeep;
-  const name = TOOLS.find((t) => t.style === tool.style)!.label;
-  const btn = [s.icon, p.short && s.iconShort];
+  const freeLine = tool.free && tool.style !== "box";
+  const [min, max] = LIMITS[tool.style];
+  const size = tool.sizes[tool.style];
 
-  // ---- The strip: can be dragged up, down, and to the other side ----
-  const home = left ? GAP : width - STRIP - GAP;
-  const x = useSharedValue(home);
-  const top = useSharedValue(0.3); // of the height
+  // ---- The round button: dragged anywhere, its place kept as parts of the area ----
+  const room = { w: width, h: Math.max(height - foot, SIZE + GAP * 2) };
+  const centre = tool.at
+    ? { x: limit(tool.at.x * room.w, KEEP, room.w - KEEP), y: limit(tool.at.y * room.h, KEEP, room.h - KEEP) }
+    : { x: Math.max(KEEP, room.w - 37), y: KEEP }; // top right, under the apps button
+  const bx = useSharedValue(centre.x);
+  const by = useSharedValue(centre.y);
   const from = useSharedValue({ x: 0, y: 0 });
-  const stripH = useSharedValue(0);
   useEffect(() => {
-    x.set(withTiming(home, { duration: 220, easing: houseEasing }));
-  }, [home, x]);
-  // Room for Redo is always kept, so the other buttons stay in place when it comes and goes.
-  const redoRoom = p.canRedo ? 0 : p.short ? 38 : 44;
-  const restTop = () => {
-    "worklet";
-    return Math.max(GAP, Math.min(height - foot - stripH.value - redoRoom, top.value * height));
+    bx.set(centre.x);
+    by.set(centre.y);
+  }, [centre.x, centre.y, bx, by]);
+
+  // ---- Which ring is out. Changing ring folds the old one in first. ----
+  const [shown, setShown] = useState<Level | null>(null);
+  const [out, setOut] = useState<{ next: Level | null } | null>(null); // folding in, then this ring comes out
+  useEffect(() => {
+    if (!out) return;
+    const id = setTimeout(() => {
+      setShown(out.next);
+      setOut(null);
+    }, FOLD_MS);
+    return () => clearTimeout(id);
+  }, [out]);
+  const go = (next: Level | null) => {
+    if (shown === null && next) {
+      setShown(next);
+      setOut(null);
+    } else setOut({ next });
   };
-  // It moves up or down when it would cover a handle of the selected highlight.
-  const dodge = useSharedValue(0);
+  const fold = () => go(null);
+  const level = out ? null : shown;
+  // A finger on the page folds it away, so it never covers the drawing.
   useAnimatedReaction(
-    () => {
-      if (aim.value || shape.value?.held) return null; // not while a finger is busy
-      if (!anchor || !frame.value) return 0;
-      const y = restTop();
-      const h = stripH.value + redoRoom;
-      const g = gripsOf(anchor, frame.value, width);
-      const under = [g.start, g.end].filter((q) => q.x > home - CLEAR && q.x < home + STRIP + CLEAR && q.y > y - CLEAR && q.y < y + h + CLEAR).map((q) => q.y);
-      if (!under.length) return 0;
-      const up = Math.min(...under) - CLEAR - h;
-      const down = Math.max(...under) + CLEAR;
-      const canUp = up >= GAP;
-      const canDown = down + h <= height - foot;
-      if (canUp && (!canDown || y - up < down - y)) return up - y;
-      return canDown ? down - y : 0; // ponytail: no room on a phone held sideways; the student can drag the strip
-    },
-    (to, was) => {
-      if (to !== null && to !== was) dodge.set(withTiming(to, { duration: 220, easing: houseEasing }));
+    () => !!aim.value || !!shape.value?.held,
+    (busy, was) => {
+      if (busy && !was) scheduleOnRN(fold);
     }
   );
-  const stripTop = () => {
-    "worklet";
-    return restTop() + dodge.value;
+
+  const startDrag = () => {
+    fold();
+    p.onUnselect();
+    p.onCard(null);
   };
+  const drop = (x: number, y: number) => p.onTool({ at: { x, y } });
   const drag = usePanGesture({
     maxPointers: 1,
     minDistance: 8,
     onActivate: () => {
       "worklet";
-      from.set({ x: x.value, y: stripTop() });
-      top.set(stripTop() / height);
-      dodge.set(0);
-      scheduleOnRN(p.onUnselect); // else it would keep moving away from the handles
-      scheduleOnRN(p.onCard, null);
+      from.set({ x: bx.value, y: by.value });
+      scheduleOnRN(startDrag);
     },
     onUpdate: (e) => {
       "worklet";
-      x.set(limit(from.value.x + e.translationX, GAP, width - STRIP - GAP));
-      top.set((from.value.y + e.translationY) / height);
+      bx.set(limit(from.value.x + e.translationX, KEEP, room.w - KEEP));
+      by.set(limit(from.value.y + e.translationY, KEEP, room.h - KEEP));
     },
     onDeactivate: () => {
       "worklet";
-      top.set(restTop() / height); // not past the end
-      const toLeft = x.value + STRIP / 2 < width / 2;
-      x.set(withTiming(toLeft ? GAP : width - STRIP - GAP, { duration: 220, easing: houseEasing }));
-      if (toLeft !== left) scheduleOnRN(p.onTool, { left: toLeft });
+      scheduleOnRN(drop, bx.value / room.w, by.value / room.h);
     },
   });
-  const stripStyle = useAnimatedStyle(() => ({ opacity: aim.value ? 0.15 : 1, transform: [{ translateX: x.value }, { translateY: stripTop() }] }));
-
-  // ---- Where the cards go ----
-  const size = useSharedValue({ w: 0, h: 0 }); // of the open card or menu
-  const onSize = (e: LayoutChangeEvent) => size.set({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height });
-  const cardWidth = Math.min(300, width - BESIDE - GAP);
-  const besideStrip = useAnimatedStyle(() => {
-    const { w, h } = size.value;
-    if (!h) return AWAY;
-    const y = limit(stripTop() + stripH.value / 2 - h / 2, GAP, Math.max(GAP, height - h - GAP));
-    return { transform: [{ translateX: left ? BESIDE : width - BESIDE - w }, { translateY: y }] };
+  const tapButton = () => {
+    if (level === "main") return fold();
+    if (level) return go("main"); // back
+    p.onUnselect(); // the ring is for the next drawing, so nothing stays selected
+    p.onCard(null);
+    go("main");
+  };
+  // A gesture tap, not a Pressable: a Pressable inside the drag misses taps on the web.
+  const down = useSharedValue(0);
+  const tap = useTapGesture({
+    maxDistance: 8,
+    onBegin: () => {
+      "worklet";
+      down.set(withTiming(1, { duration: 90, reduceMotion: ReduceMotion.Never }));
+    },
+    onActivate: () => {
+      "worklet";
+      scheduleOnRN(tapButton);
+    },
+    onFinalize: () => {
+      "worklet";
+      down.set(withSpring(0, SPRING));
+    },
   });
-  // Above the highlight; below it when there is no room.
+  const button = useExclusiveGestures(drag, tap);
+  const buttonStyle = useAnimatedStyle(() => ({
+    opacity: withTiming(aim.value ? 0.25 : 1, { duration: 160 }),
+    transform: [{ translateX: bx.value - SIZE / 2 }, { translateY: by.value - SIZE / 2 }, { scale: 1 - 0.06 * down.value }],
+  }));
+  const spin = useSharedValue(0);
+  useEffect(() => {
+    spin.set(withSpring(level === "main" ? 1 : 0, SPRING));
+  }, [level, spin]);
+  const pencil = useAnimatedStyle(() => ({ opacity: 1 - Math.min(1, spin.value), transform: [{ rotate: `${spin.value * 90}deg` }] }));
+  const cross = useAnimatedStyle(() => ({ opacity: Math.min(1, spin.value), transform: [{ rotate: `${(spin.value - 1) * 90}deg` }] }));
+
+  // ---- The buttons of each ring. Choices that belong together share one sausage. ----
+  const setSize = (n: number) => p.onInk({ size: limit(n, min, max) }, true);
+  const step = (max - min) / SIZE_STEPS;
+  const icon = (name: React.ComponentProps<typeof Ionicons>["name"], color = btnInk) => <Ionicons name={name} size={21} color={color} />;
+  const one = (seg: Seg): Item => ({ key: seg.key, segs: [seg] });
+  const colour = (c: (typeof MARK_COLORS)[number]): Item =>
+    one({
+      key: c.hex,
+      label: c.name,
+      on: c.hex === tool.color,
+      state: "radio",
+      onPress: () => c.hex !== tool.color && p.onInk({ color: c.hex }, true),
+      body: <View style={[s.pickDot, { backgroundColor: c.hex }]} />,
+    });
+  const dotSize = 6 + (18 * (size - min)) / (max - min);
+  const rings: Item[][] =
+    shown === "pens"
+      ? [
+          [
+            {
+              key: "pen",
+              label: "Pen",
+              segs: TOOLS.map((t) => ({
+                key: t.style,
+                label: t.label,
+                on: t.style === tool.style,
+                state: "radio",
+                onPress: () => p.onTool({ style: t.style }),
+                body: <Letter style={t.style} color={tool.color} ink={ink} />,
+              })),
+            },
+          ],
+          [
+            {
+              key: "line",
+              label: "Line",
+              segs: [false, true].map((free) => ({
+                key: String(free),
+                label: free ? "Free line" : "Straight line",
+                on: tool.style !== "box" && free === tool.free,
+                off: tool.style === "box",
+                state: "radio",
+                onPress: () => p.onTool({ free }),
+                body: <Line free={free} color={tool.color} />,
+              })),
+            },
+          ],
+        ]
+      : shown === "ink"
+        ? [
+            [
+              {
+                key: "size",
+                label: "Size",
+                segs: [
+                  { key: "smaller", label: "Smaller", off: size <= min + 1e-6, onPress: () => setSize(size - step), body: icon("remove") },
+                  { key: "now", label: "Size now", body: <View style={[s.sizeDot, { backgroundColor: tool.color, width: dotSize, height: dotSize }]} /> },
+                  { key: "bigger", label: "Bigger", off: size >= max - 1e-6, onPress: () => setSize(size + step), body: icon("add") },
+                ],
+              },
+            ],
+            MARK_COLORS.slice(0, 6).map(colour),
+            MARK_COLORS.slice(6).map(colour),
+          ]
+        : [
+            [
+              one({
+                key: "pens",
+                label: "Change pen and line",
+                on: true,
+                onPress: () => go("pens"),
+                body: freeLine ? <Line free color={tool.color} thick={tool.style === "marker"} /> : <Letter style={tool.style} color={tool.color} ink={ink} />,
+              }),
+              one({ key: "ink", label: "Colour and size", onPress: () => go("ink"), body: <View style={[s.pickDot, { backgroundColor: tool.color }]} /> }),
+              {
+                key: "steps",
+                label: "Undo and redo",
+                segs: [
+                  { key: "undo", label: "Undo", off: !p.canUndo, onPress: p.onUndo, body: icon("arrow-undo") },
+                  { key: "redo", label: "Redo", off: !p.canRedo, onPress: p.onRedo, body: icon("arrow-redo") },
+                ],
+              },
+              one({ key: "done", label: "Stop highlighting", filled: true, onPress: p.onClose, body: icon("checkmark", colors.white) }),
+            ],
+          ];
+  const spots = shown ? ringSpots(centre, rings.map((r) => r.map((it) => ({ w: widthOf(it), h: SEG + EDGE * 2 }))), room).flat() : [];
+  const items = rings.flat();
+
+  // ---- The selected highlight's menu: above it, below when there is no room ----
+  const box = useSharedValue({ w: 0, h: 0 }); // of the open card or menu
+  const onSize = (e: LayoutChangeEvent) => box.set({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height });
+  const cardWidth = Math.min(300, width - GAP * 2);
   const besideMark = useAnimatedStyle(() => {
     const f = frame.value;
-    const { w, h } = size.value;
+    const { w, h } = box.value;
     if (!anchor || !f || !h || shape.value?.held) return AWAY;
     const b = toScreen(anchor, f);
     if (b.y + b.h < 0 || b.y > height) return AWAY; // scrolled away
@@ -151,59 +276,13 @@ export function HighlightBar(p: Props) {
     const above = b.y - out - h;
     const below = b.y + b.h + out;
     const y = above >= GAP ? above : below + h <= height - GAP ? below : GAP;
-    return { transform: [{ translateX: limit(b.x + b.w / 2 - w / 2, left ? BESIDE : GAP, width - w - (left ? GAP : BESIDE)) }, { translateY: y }] };
+    return { transform: [{ translateX: limit(b.x + b.w / 2 - w / 2, GAP, width - w - GAP) }, { translateY: y }] };
   });
-
-  const inkCard = (look: Ink, free: boolean) => (
-    <>
-      <View style={s.dots} accessibilityRole="radiogroup" accessibilityLabel="Colour">
-        {MARK_COLORS.map((c) => {
-          const on = c.hex === look.color;
-          return (
-            <Pressable
-              key={c.hex}
-              onPress={() => !on && p.onInk({ color: c.hex }, true)}
-              accessibilityRole="radio"
-              accessibilityLabel={c.name}
-              accessibilityState={{ checked: on }}
-              style={s.dotCell}
-            >
-              <View style={[s.pick, on && { borderColor: btnInk }]}>
-                <View style={[s.pickDot, { backgroundColor: c.hex }]} />
-              </View>
-            </Pressable>
-          );
-        })}
-      </View>
-      <View style={s.row}>
-        <Text style={[s.small, { color: ink }]} maxFontSizeMultiplier={1.2}>
-          Size
-        </Text>
-        <Slider
-          label="Size"
-          value={look.size}
-          min={LIMITS[look.style][0]}
-          max={LIMITS[look.style][1]}
-          step={0.001}
-          color={look.color}
-          night={night}
-          onChange={(v) => p.onInk({ size: v }, false)}
-          onEnd={(v) => p.onInk({ size: v }, true)}
-        />
-        <Sample look={look} free={free} pageWidth={p.pageWidth} night={night} />
-      </View>
-    </>
-  );
-  // From the strip: for the next drawing, so nothing stays selected.
-  const open = (which: Card) => {
-    p.onCard(card === which && !selected ? null : which);
-    p.onUnselect();
-  };
 
   return (
     <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
-      {p.hint && !selected && !card && (
-        <View pointerEvents="none" style={[s.hintWrap, { bottom: foot }, left ? { paddingLeft: BESIDE } : { paddingRight: BESIDE }]}>
+      {p.hint && !selected && !shown && (
+        <View pointerEvents="none" style={[s.hintWrap, { bottom: foot }]}>
           <View style={[s.card, s.hint, night && s.night]}>
             <Text style={[s.text, { color: ink }]}>One finger marks. Two fingers move the page.</Text>
           </View>
@@ -214,7 +293,44 @@ export function HighlightBar(p: Props) {
         <Animated.View key={`${selected.id}:${card}`} onLayout={onSize} style={[s.place, besideMark]}>
           <Animated.View entering={FadeIn.duration(150)} style={[s.card, night && s.night, card === "ink" ? [s.inkCard, { width: cardWidth }] : s.menu]}>
             {card === "ink" ? (
-              inkCard(selected, !!selected.path)
+              <>
+                <View style={s.dots} accessibilityRole="radiogroup" accessibilityLabel="Colour">
+                  {MARK_COLORS.map((c) => {
+                    const on = c.hex === selected.color;
+                    return (
+                      <Pressable
+                        key={c.hex}
+                        onPress={() => !on && p.onInk({ color: c.hex }, true)}
+                        accessibilityRole="radio"
+                        accessibilityLabel={c.name}
+                        accessibilityState={{ checked: on }}
+                        style={s.dotCell}
+                      >
+                        <View style={[s.pick, on && { borderColor: btnInk }]}>
+                          <View style={[s.pickDot, { backgroundColor: c.hex }]} />
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <View style={s.row}>
+                  <Text style={[s.small, { color: ink }]} maxFontSizeMultiplier={1.2}>
+                    Size
+                  </Text>
+                  <Slider
+                    label="Size"
+                    value={selected.size}
+                    min={LIMITS[selected.style][0]}
+                    max={LIMITS[selected.style][1]}
+                    step={0.001}
+                    color={selected.color}
+                    night={night}
+                    onChange={(v) => p.onInk({ size: v }, false)}
+                    onEnd={(v) => p.onInk({ size: v }, true)}
+                  />
+                  <Sample look={selected} free={!!selected.path} pageWidth={p.pageWidth} night={night} />
+                </View>
+              </>
             ) : (
               <>
                 {!!selected.note && (
@@ -241,66 +357,39 @@ export function HighlightBar(p: Props) {
         </Animated.View>
       )}
 
-      {card && !selected && (
-        <Animated.View key={card} onLayout={onSize} style={[s.place, besideStrip]}>
-          <Animated.View entering={FadeIn.duration(150)} style={[s.card, s.inkCard, night && s.night, { width: cardWidth }]}>
-            {card === "ink" ? (
-              inkCard(inkOf(tool), tool.free && tool.style !== "box")
+      {shown &&
+        items.map((it, i) => (
+          <Orb key={`${shown}:${it.key}`} item={it} from={centre} to={spots[i]} order={i} open={!out} night={night} />
+        ))}
+
+      <GestureDetector gesture={button}>
+        <Animated.View style={[s.place, buttonStyle]}>
+          <View
+            accessible
+            accessibilityRole="button"
+            accessibilityLabel={level === "main" ? "Close highlight tools" : level ? "Back" : "Highlight tools"}
+            accessibilityHint={level ? undefined : "Drag to move it"}
+            accessibilityState={{ expanded: !!level }}
+            accessibilityActions={[{ name: "activate" }]}
+            onAccessibilityAction={tapButton}
+            style={s.fab}
+          >
+            {level === "pens" || level === "ink" ? (
+              <Animated.View key="back" entering={FadeIn.duration(140)}>
+                <Ionicons name="arrow-back" size={24} color={colors.white} />
+              </Animated.View>
             ) : (
               <>
-                <View style={[s.group, night && s.soft]} accessibilityRole="radiogroup" accessibilityLabel="Pen">
-                  {TOOLS.map((t) => (
-                    <Choice key={t.style} label={t.label} on={t.style === tool.style} ink={ink} night={night} onPress={() => p.onTool({ style: t.style })}>
-                      <Letter style={t.style} color={tool.color} ink={ink} />
-                    </Choice>
-                  ))}
-                </View>
-                <View style={[s.group, night && s.soft, tool.style === "box" && s.off]} accessibilityRole="radiogroup" accessibilityLabel="Line">
-                  {[false, true].map((free) => (
-                    <Choice
-                      key={String(free)}
-                      label={free ? "Free" : "Straight"}
-                      on={free === tool.free}
-                      off={tool.style === "box"}
-                      ink={ink}
-                      night={night}
-                      onPress={() => p.onTool({ free })}
-                    >
-                      <Line free={free} color={tool.color} />
-                    </Choice>
-                  ))}
-                </View>
+                <Animated.View style={[s.face, pencil]}>
+                  <Ionicons name="pencil" size={23} color={colors.white} />
+                </Animated.View>
+                <Animated.View style={[s.face, cross]}>
+                  <Ionicons name="close" size={27} color={colors.white} />
+                </Animated.View>
               </>
             )}
-          </Animated.View>
-        </Animated.View>
-      )}
-
-      <GestureDetector gesture={drag}>
-        <Animated.View onLayout={(e) => stripH.set(e.nativeEvent.layout.height)} style={[s.place, s.card, s.strip, night && s.night, stripStyle]}>
-          <View style={[s.handle, night && { backgroundColor: "#5a5a9a" }]} />
-          <Pressable
-            onPress={() => open("pens")}
-            accessibilityRole="button"
-            accessibilityLabel="Change pen"
-            accessibilityValue={{ text: tool.free && tool.style !== "box" ? `${name}, free` : name }}
-            accessibilityState={{ expanded: card === "pens" }}
-            style={[btn, s.now, night && s.soft]}
-          >
-            {tool.free && tool.style !== "box" ? <Line free color={tool.color} thick={tool.style === "marker"} /> : <Letter style={tool.style} color={tool.color} ink={ink} />}
-          </Pressable>
-          <Pressable
-            onPress={() => open("ink")}
-            accessibilityRole="button"
-            accessibilityLabel="Colour and size"
-            accessibilityState={{ expanded: card === "ink" && !selected }}
-            style={btn}
-          >
-            <View style={[s.pickDot, { backgroundColor: tool.color }]} />
-          </Pressable>
-          <IconBtn icon="arrow-undo" label="Undo" color={btnInk} style={btn} disabled={!p.canUndo} onPress={p.onUndo} />
-          {p.canRedo && <IconBtn icon="arrow-redo" label="Redo" color={btnInk} style={btn} onPress={p.onRedo} />}
-          <IconBtn icon="checkmark" label="Stop highlighting" color={btnInk} style={btn} onPress={p.onClose} />
+            <View style={[s.badge, { backgroundColor: tool.color }]} />
+          </View>
         </Animated.View>
       </GestureDetector>
 
@@ -341,6 +430,53 @@ export function HighlightBar(p: Props) {
   );
 }
 
+// One round button or sausage of the ring. It springs out of the big button, the next one
+// a moment later, and folds straight back in.
+function Orb({ item, from, to, order, open, night }: { item: Item; from: Point; to: Point; order: number; open: boolean; night: boolean }) {
+  const t = useSharedValue(0);
+  useEffect(() => {
+    t.set(open ? withDelay(order * 28, withSpring(1, SPRING), ReduceMotion.Never) : withTiming(0, { duration: FOLD_MS - 20, easing: houseEasing, reduceMotion: ReduceMotion.Never }));
+  }, [open, order, t]);
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const w = widthOf(item);
+  const h = SEG + EDGE * 2;
+  const style = useAnimatedStyle(() => ({
+    opacity: Math.min(1, t.value * 1.5),
+    transform: [{ translateX: dx * t.value }, { translateY: dy * t.value }, { scale: 0.3 + 0.7 * t.value }],
+  }));
+  const pill = item.segs.length > 1;
+  return (
+    <Animated.View
+      pointerEvents={open ? "box-none" : "none"}
+      accessibilityRole={pill && item.segs[0].state ? "radiogroup" : undefined}
+      accessibilityLabel={pill ? item.label : undefined}
+      style={[s.place, s.orb, night && s.orbNight, { left: from.x - w / 2, top: from.y - h / 2, width: w, height: h }, !pill && item.segs[0].on && s.orbOn, !pill && item.segs[0].filled && s.orbFilled, style]}
+    >
+      {item.segs.map((seg) =>
+        seg.onPress ? (
+          <Pressable
+            key={seg.key}
+            onPress={seg.onPress}
+            disabled={seg.off}
+            accessibilityRole={seg.state ?? "button"}
+            accessibilityLabel={seg.label}
+            accessibilityState={seg.state ? { checked: !!seg.on, disabled: !!seg.off } : { disabled: !!seg.off }}
+            hitSlop={pill ? 0 : 4}
+            style={({ pressed }) => [s.seg, pill && seg.on && (night ? s.segOnNight : s.segOn), seg.off && s.off, pressed && s.pressed]}
+          >
+            {seg.body}
+          </Pressable>
+        ) : (
+          <View key={seg.key} accessible accessibilityLabel={seg.label} style={s.seg}>
+            {seg.body}
+          </View>
+        )
+      )}
+    </Animated.View>
+  );
+}
+
 // A short piece at its real thickness on the page.
 const WAVE = [0, 5000, 1700, 1000, 3300, 1000, 5000, 5000, 6700, 9000, 8300, 9000, 10000, 5000];
 function Sample({ look, free, pageWidth, night }: { look: Ink; free: boolean; pageWidth: number; night: boolean }) {
@@ -372,28 +508,9 @@ function Letter({ style, color, ink }: { style: MarkStyle; color: string; ink: s
 
 function Line({ free, color, thick = false }: { free: boolean; color: string; thick?: boolean }) {
   return (
-    <Svg width={30} height={20} viewBox="0 0 30 20">
+    <Svg width={26} height={18} viewBox="0 0 30 20">
       <Path d={free ? "M4 13C8 1 12 3 15 10S22 18 26 7" : "M4 10H26"} fill="none" stroke={color} strokeWidth={thick ? 6 : 3} strokeOpacity={thick ? 0.6 : 1} strokeLinecap="round" />
     </Svg>
-  );
-}
-
-type ChoiceProps = { label: string; on: boolean; off?: boolean; ink: string; night: boolean; onPress: () => void; children: React.ReactNode };
-function Choice({ label, on, off = false, ink, night, onPress, children }: ChoiceProps) {
-  return (
-    <Pressable
-      disabled={off}
-      onPress={onPress}
-      accessibilityRole="radio"
-      accessibilityLabel={label}
-      accessibilityState={{ checked: on, disabled: off }}
-      style={[s.choice, on && s.on, on && night && s.onNight]}
-    >
-      {children}
-      <Text style={[s.small, { color: ink }]} numberOfLines={1} maxFontSizeMultiplier={1.1}>
-        {label}
-      </Text>
-    </Pressable>
   );
 }
 
@@ -424,14 +541,25 @@ const s = StyleSheet.create({
   place: { position: "absolute", left: 0, top: 0 },
   card: { borderRadius: radius.xl, backgroundColor: colors.white, borderWidth: 1.5, borderColor: "#c9caf9", ...shadow },
   night: { backgroundColor: colors.nightCard, borderColor: "#3a3a7a" },
-  soft: { backgroundColor: "#2c2c55" },
   off: { opacity: 0.35 },
-  pressed: { transform: [{ scale: 0.94 }] },
-  strip: { width: STRIP, paddingBottom: 4, alignItems: "center" },
-  handle: { width: 20, height: 4, marginTop: 7, marginBottom: 5, borderRadius: radius.pill, backgroundColor: "#c9caf9" },
+  pressed: { transform: [{ scale: 0.92 }] },
+  // Same as the reader's round audio button.
+  fab: { width: SIZE, height: SIZE, borderRadius: radius.pill, backgroundColor: colors.primary, alignItems: "center", justifyContent: "center", ...shadow },
+  face: { position: "absolute" },
+  badge: { position: "absolute", top: 4, right: 4, width: 13, height: 13, borderRadius: radius.pill, borderWidth: 2, borderColor: colors.white },
+  orb: {
+    flexDirection: "row", borderRadius: radius.pill, alignItems: "center", justifyContent: "center",
+    backgroundColor: colors.white, borderWidth: EDGE, borderColor: "#c9caf9", ...shadow, shadowRadius: 10, shadowOffset: { width: 0, height: 5 },
+  },
+  seg: { width: SEG, height: SEG, borderRadius: radius.pill, alignItems: "center", justifyContent: "center" },
+  segOn: { backgroundColor: colors.primarySoft, borderWidth: EDGE, borderColor: colors.primary },
+  segOnNight: { backgroundColor: "#2c2c55", borderWidth: EDGE, borderColor: colors.primary },
+  sizeDot: { borderRadius: radius.pill },
+  orbNight: { backgroundColor: "#24244a", borderColor: "#3a3a7a" },
+  orbOn: { backgroundColor: colors.primarySoft, borderColor: colors.primary },
+  orbOnNight: { backgroundColor: "#2c2c55", borderColor: colors.primary },
+  orbFilled: { backgroundColor: colors.primary, borderColor: colors.primary },
   icon: { width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: radius.pill },
-  iconShort: { height: 38 },
-  now: { backgroundColor: colors.primarySoft },
   menu: { paddingHorizontal: 6, paddingVertical: 1, maxWidth: 230 },
   menuRow: { flexDirection: "row", justifyContent: "center" },
   noteText: { paddingHorizontal: 10, paddingTop: 10 },
@@ -441,10 +569,6 @@ const s = StyleSheet.create({
   small: { fontFamily: fonts.bodyBold, fontSize: 12 },
   row: { flexDirection: "row", alignItems: "center", gap: 10 },
   inkCard: { padding: 12, gap: 8 },
-  group: { flexDirection: "row", padding: 3, borderRadius: radius.lg, backgroundColor: colors.primarySoft },
-  choice: { flex: 1, paddingVertical: 7, gap: 4, alignItems: "center", borderRadius: radius.lg - 3, borderWidth: 1.5, borderColor: "transparent" },
-  on: { backgroundColor: colors.white, borderColor: colors.primary },
-  onNight: { backgroundColor: colors.nightCard },
   letterBox: { width: 22, height: 22, alignItems: "center", justifyContent: "center", borderRadius: 3 },
   letter: { fontFamily: fonts.display, fontWeight: "700", fontSize: 14, lineHeight: 17 },
   sample: { width: 51, height: 45, borderRadius: radius.md, borderWidth: 1.5, borderColor: colors.line, backgroundColor: colors.white, overflow: "hidden" },
@@ -461,6 +585,6 @@ const s = StyleSheet.create({
     fontFamily: fonts.body, fontSize: 16, textAlignVertical: "top",
   },
   noteBtns: { flexDirection: "row", justifyContent: "flex-end", gap: 8 },
-  noteBtn: { minWidth: 84, height: 44, paddingHorizontal: 16, alignItems: "center", justifyContent: "center", borderRadius: radius.pill },
   noteBtnText: { fontFamily: fonts.bodyBold, fontSize: 14 },
+  noteBtn: { minWidth: 84, height: 44, paddingHorizontal: 16, alignItems: "center", justifyContent: "center", borderRadius: radius.pill },
 });
